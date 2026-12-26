@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # BASHBOARD MODULE: [01] Enterprise LEMP Stack Interactive TUI Installer
-# Version:          1.9.1 (Security Audit Hardened: Strict Subshell run_task,
-#                   SHA-512 Verified WP-CLI, Fixed phpMyAdmin Location Order,
-#                   SHA-256 Hashed Redis ACLs + Explicit Loopback Bind,
-#                   CIDR-Guarded Cloudflare Updater, Shared Root ACME Webroot)
+# Version:          1.9.2 (Security Audit Hardened: Dynamic Redis maxmemory +
+#                   ACL flock & Rollback, Hardened php.ini Updater, Strict
+#                   Subshell run_task, SHA-512 Verified WP-CLI, Fixed PMA Order,
+#                   RFC1918/CGNAT-Filtered CF Updater, Shared Root ACME Webroot)
 # Architecture:     Interactive TUI | Dynamic Discovery | Global Infrastructure Base
 # Platform:         Debian 11/12/13, Ubuntu 22.04/24.04/26.04 LTS
 # ==============================================================================
@@ -57,6 +57,12 @@ if [ -f /etc/os-release ]; then
 else
     echo -e "${RED}❌ [FATAL] /etc/os-release not found. Cannot determine Linux distribution.${NC}" >&2
     exit 1
+fi
+
+if [ -d "/run" ]; then
+    readonly REDIS_ACL_LOCK="/run/bashboard_redis_acl.lock"
+else
+    readonly REDIS_ACL_LOCK="/var/run/bashboard_redis_acl.lock"
 fi
 
 readonly INSTALL_LOG="/var/log/bashboard_lemp_install.log"
@@ -207,7 +213,7 @@ draw_tui() {
     st_pma=$(detect_pma_status)
 
     echo -e "${CYAN}┌────────────────────────────────────────────────────────────────────────────────────────────┐${NC}"
-    printf "   🚀 ${BOLD}${WHITE}%-50s${NC}    ${GREEN}Module: %-25s${NC}\n" "BASHBOARD LEMP SUITE (V1.9.1)" "LEMP Installer TUI"
+    printf "   🚀 ${BOLD}${WHITE}%-50s${NC}    ${GREEN}Module: %-25s${NC}\n" "BASHBOARD LEMP SUITE (V1.9.2)" "LEMP Installer TUI"
     echo -e "${CYAN}├────────────────────────────────────────────────────────────────────────────────────────────┤${NC}"
     echo -e "   📋 ${PURPLE}${BOLD}COMPONENT SELECTION & ENVIRONMENT STATUS${NC}"
     echo -e "      Target Distribution: ${WHITE}${NAME:-Linux} (${OS_CODENAME})${NC}"
@@ -374,7 +380,7 @@ ssl_session_tickets off;
 EOF
     fi
 
-    # 8.3 Global Cloudflare Real-IP Engine (Preserves live updates & blocks 0.0.0.0/0 CIDRs)
+    # 8.3 Global Cloudflare Real-IP Engine (Preserves live updates & blocks private/wildcard CIDRs)
     deploy_cf_realip() {
         local cf_conf="/etc/nginx/conf.d/00-cloudflare-realip.conf"
 
@@ -420,9 +426,13 @@ trap 'rm -f "$TMP_CONF"' EXIT
 v4=$(curl -fsSL --connect-timeout 5 --max-time 10 https://www.cloudflare.com/ips-v4)
 v6=$(curl -fsSL --connect-timeout 5 --max-time 10 https://www.cloudflare.com/ips-v6)
 
-# Strict CIDR validation: rejects wildcard/overbroad masks (e.g., 0.0.0.0/0../7 or ::/0../15)
-v4_clean=$(echo "$v4" | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}/([89]|[12][0-9]|3[0-2])$' | grep -vE '^(0\.|10\.|127\.|169\.254\.|192\.168\.)' || true)
-v6_clean=$(echo "$v6" | grep -E '^[0-9a-fA-F:]+/(1[6-9]|[2-9][0-9]|1[01][0-9]|12[0-8])$' | grep -vE '^::/' || true)
+# Strict CIDR validation: rejects wildcard/overbroad masks & RFC1918/CGNAT/loopback networks
+v4_clean=$(echo "$v4" \
+    | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}/([89]|[12][0-9]|3[0-2])$' \
+    | grep -vE '^(0\.|10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)' || true)
+v6_clean=$(echo "$v6" \
+    | grep -E '^[0-9a-fA-F:]+/(1[6-9]|[2-9][0-9]|1[01][0-9]|12[0-8])$' \
+    | grep -viE '^(::/|fe80:|fc|fd)' || true)
 
 v4_cnt=$(echo "$v4_clean" | grep -c '/' || true)
 v6_cnt=$(echo "$v6_clean" | grep -c '/' || true)
@@ -448,6 +458,7 @@ else
     exit 1
 fi
 EOF
+        chown root:root "/usr/local/bin/bashboard-update-cf-ips"
         chmod 755 "/usr/local/bin/bashboard-update-cf-ips"
 
         cat > "/etc/cron.d/bashboard-cf-ips" <<'EOF'
@@ -580,17 +591,27 @@ if [ "$INSTALL_PHP" -eq 1 ]; then
     run_task "Installing PHP ${PHP_VER}-FPM core & available extensions" \
         apt-get install -y "${VALID_PHP_PKGS[@]}"
 
-    php_ini_file="/etc/php/${PHP_VER}/fpm/php.ini"
-    if [ -f "$php_ini_file" ]; then
-        run_task "Tuning PHP-FPM php.ini limits & hiding expose_php" bash -c "
-            sed -i 's/^upload_max_filesize = .*/upload_max_filesize = 128M/' '$php_ini_file'
-            sed -i 's/^post_max_size = .*/post_max_size = 128M/' '$php_ini_file'
-            sed -i 's/^memory_limit = .*/memory_limit = 512M/' '$php_ini_file'
-            sed -i 's/^max_execution_time = .*/max_execution_time = 300/' '$php_ini_file'
-            sed -i 's/^;cgi.fix_pathinfo=1/cgi.fix_pathinfo=0/' '$php_ini_file'
-            sed -i 's/^expose_php = .*/expose_php = Off/' '$php_ini_file'
-        "
-    fi
+    tune_php_ini() {
+        local ini="/etc/php/${PHP_VER}/fpm/php.ini"
+        [ -f "$ini" ] || return 0
+
+        local key val
+        while IFS='=' read -r key val; do
+            if grep -qE "^[[:space:]]*;?[[:space:]]*${key}[[:space:]]*=" "$ini"; then
+                sed -i -E "s|^[[:space:]]*;?[[:space:]]*${key}[[:space:]]*=.*|${key} = ${val}|" "$ini"
+            else
+                echo "${key} = ${val}" >> "$ini"
+            fi
+        done <<'EOF'
+upload_max_filesize=128M
+post_max_size=128M
+memory_limit=512M
+max_execution_time=300
+cgi.fix_pathinfo=0
+expose_php=Off
+EOF
+    }
+    run_task "Tuning PHP-FPM php.ini limits & hiding expose_php" tune_php_ini
 
     # Harden ImageMagick policy.xml to block Ghostscript/URL/MVG delegate exploits
     harden_imagemagick_policy() {
@@ -617,7 +638,7 @@ if [ "$INSTALL_PHP" -eq 1 ]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 11. COMPONENT 4: REDIS OBJECT CACHE (SHA-256 ACLs & Explicit Loopback Bind)
+# 11. COMPONENT 4: REDIS OBJECT CACHE (SHA-256 ACLs, Dynamic maxmemory & Loopback)
 # ------------------------------------------------------------------------------
 if [ "$INSTALL_REDIS" -eq 1 ]; then
     echo -e "\n${BLUE}--- [4/6] Configuring Redis Cache Subsystem (SHA-256 ACL Isolated) ---${NC}"
@@ -628,7 +649,8 @@ if [ "$INSTALL_REDIS" -eq 1 ]; then
         local acl_file="/etc/redis/users.acl"
         local admin_cred="/etc/bashboard/redis-admin.cred"
 
-        [ -f "$redis_conf" ] || return 1
+        [ -f "$redis_conf" ] && [ ! -L "$redis_conf" ] || return 1
+        [ ! -L "$acl_file" ] || return 1
 
         # Generate or reuse persistent root-only Redis admin password (idempotent)
         local admin_pass=""
@@ -661,14 +683,29 @@ EOF
             pubsub_sel=" &*"
         fi
 
-        # Preserve any existing per-tenant ACL entries (user v_*) when re-running installer
-        local existing_tenants=""
-        if [ -f "$acl_file" ] && [ ! -L "$acl_file" ]; then
-            existing_tenants=$(grep -E '^user v_[a-z0-9_]+ ' "$acl_file" 2>/dev/null || true)
-        fi
+        # Dynamic Redis memory ceiling (12% of RAM, clamped 128MB..1024MB) so LRU actually prevents OOM
+        local mem_total_kb mem_total_mb redis_maxmem_mb
+        mem_total_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo "2097152")
+        mem_total_mb=$(( mem_total_kb / 1024 ))
+        redis_maxmem_mb=$(( mem_total_mb * 12 / 100 ))
+        [ "$redis_maxmem_mb" -lt 128 ] && redis_maxmem_mb=128
+        [ "$redis_maxmem_mb" -gt 1024 ] && redis_maxmem_mb=1024
 
+        cp -a "$redis_conf" "${redis_conf}.bak"
+        [ -f "$acl_file" ] && cp -a "$acl_file" "${acl_file}.bak"
+
+        # Preserve any existing per-tenant ACL entries (user v_*) under flock when re-running installer
         (
             umask 077
+            [ -L "$REDIS_ACL_LOCK" ] && exit 1
+            exec 202>>"$REDIS_ACL_LOCK"
+            flock -w 10 202 || exit 1
+
+            local existing_tenants=""
+            if [ -f "$acl_file" ] && [ ! -L "$acl_file" ]; then
+                existing_tenants=$(grep -E '^user v_[a-z0-9_]+ ' "$acl_file" 2>/dev/null || true)
+            fi
+
             {
                 echo "user default off"
                 echo "user bashboard_admin on #${admin_sha256} ~*${pubsub_sel} +@all"
@@ -692,9 +729,10 @@ EOF
         # Note: FLUSHALL/FLUSHDB are strictly blocked per-tenant in ACLs while remaining available to bashboard_admin
         cat >> "$redis_conf" <<EOF
 
-# Bashboard Redis Security (Loopback Bind, SHA-256 ACLs & Infrastructure Command Lockdown)
+# Bashboard Redis Security (Loopback Bind, Bounded LRU, SHA-256 ACLs & Command Lockdown)
 ${bind_line}
 protected-mode yes
+maxmemory ${redis_maxmem_mb}mb
 maxmemory-policy allkeys-lru
 aclfile /etc/redis/users.acl
 rename-command KEYS ""
@@ -709,15 +747,26 @@ rename-command REPLICAOF ""
 # End Bashboard Redis Security
 EOF
 
-        systemctl enable redis-server || return 1
-        systemctl restart redis-server || return 1
-        systemctl is-active --quiet redis-server || return 1
+        systemctl enable redis-server || true
+        if ! systemctl restart redis-server || ! systemctl is-active --quiet redis-server; then
+            mv -f "${redis_conf}.bak" "$redis_conf"
+            [ -f "${acl_file}.bak" ] && mv -f "${acl_file}.bak" "$acl_file"
+            systemctl restart redis-server || true
+            return 1
+        fi
 
         # Verify SHA-256 ACL authentication works
-        REDISCLI_AUTH="$admin_pass" redis-cli --user bashboard_admin PING | grep -qx "PONG"
+        if ! REDISCLI_AUTH="$admin_pass" redis-cli --user bashboard_admin PING | grep -qx "PONG"; then
+            mv -f "${redis_conf}.bak" "$redis_conf"
+            [ -f "${acl_file}.bak" ] && mv -f "${acl_file}.bak" "$acl_file"
+            systemctl restart redis-server || true
+            return 1
+        fi
+
+        rm -f "${redis_conf}.bak" "${acl_file}.bak"
     }
 
-    run_task "Enforcing Redis loopback bind & SHA-256 ACL isolation" configure_hardened_redis
+    run_task "Enforcing Redis loopback bind, maxmemory & SHA-256 ACL" configure_hardened_redis
 fi
 
 # ------------------------------------------------------------------------------
@@ -743,6 +792,7 @@ if [ "$INSTALL_WPCLI" -eq 1 ]; then
         # Smoke-test verified PHAR strictly as unprivileged 'nobody', never as root
         runuser -u nobody -- php "$tmp_wp" --info >/dev/null 2>&1 || return 1
 
+        [ -L /usr/local/bin/wp ] && rm -f /usr/local/bin/wp
         chown root:root "$tmp_wp"
         mv -f "$tmp_wp" /usr/local/bin/wp
         tmp_wp=""
@@ -782,18 +832,26 @@ if [ "$INSTALL_PMA" -eq 1 ]; then
 
         mkdir -p "$pma_tmp" /run/php "/etc/php/${PMA_PHP_VER}/fpm/pool.d"
         chown -R "${pma_user}:www-data" /var/lib/phpmyadmin
+        chmod 750 /var/lib/phpmyadmin
+        chown "${pma_user}:${pma_user}" "$pma_tmp"
         chmod 700 "$pma_tmp"
-        if [ -f /etc/phpmyadmin/config-db.php ]; then
+
+        if [ -f /etc/phpmyadmin/config-db.php ] && [ ! -L /etc/phpmyadmin/config-db.php ]; then
             chown "root:${pma_user}" /etc/phpmyadmin/config-db.php 2>/dev/null || true
             chmod 640 /etc/phpmyadmin/config-db.php 2>/dev/null || true
         fi
 
-        if [ ! -f /var/lib/phpmyadmin/blowfish_secret.inc.php ] || ! grep -q "blowfish_secret" /var/lib/phpmyadmin/blowfish_secret.inc.php 2>/dev/null; then
+        local bf_file="/var/lib/phpmyadmin/blowfish_secret.inc.php"
+        [ -L "$bf_file" ] && rm -f "$bf_file"
+        if [ ! -f "$bf_file" ] || ! grep -q "blowfish_secret" "$bf_file" 2>/dev/null; then
             local bf_secret
             bf_secret=$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 32)
-            printf "<?php\n\$cfg['blowfish_secret'] = '%s';\n" "$bf_secret" > /var/lib/phpmyadmin/blowfish_secret.inc.php
-            chown "${pma_user}:${pma_user}" /var/lib/phpmyadmin/blowfish_secret.inc.php
-            chmod 600 /var/lib/phpmyadmin/blowfish_secret.inc.php
+            (
+                umask 077
+                printf "<?php\n\$cfg['blowfish_secret'] = '%s';\n" "$bf_secret" > "$bf_file"
+                chown "${pma_user}:${pma_user}" "$bf_file"
+                chmod 600 "$bf_file"
+            )
         fi
 
         cat > "$pma_pool" <<EOF
@@ -876,7 +934,11 @@ server {
         deny all;
     }
 
-    location ~* ^/(?:libraries|setup|templates|locale|sql)(?:/|$) {
+    location ~* ^/(?:libraries|setup|templates|locale|sql|tmp|vendor)(?:/|$) {
+        deny all;
+    }
+
+    location ~* \.(?:bak|old|orig|save|sql|log|swp)$ {
         deny all;
     }
 
@@ -913,7 +975,7 @@ echo -e "==================================================================${NC}
 [ "$INSTALL_NGINX" -eq 1 ] && printf "   %-20s: %b\n" "Nginx Status" "$(systemctl is-active --quiet nginx && echo "${GREEN}● ACTIVE${NC}" || echo "${RED}○ FAILED${NC}")"
 [ "$INSTALL_MARIADB" -eq 1 ] && printf "   %-20s: %b\n" "MariaDB Status" "$(systemctl is-active --quiet mariadb && echo "${GREEN}● ACTIVE${NC}" || echo "${RED}○ FAILED${NC}")"
 [ "$INSTALL_PHP" -eq 1 ] && printf "   %-20s: %b\n" "PHP-FPM Engine" "$(systemctl is-active --quiet "php${PHP_VER}-fpm" && echo "${GREEN}● ACTIVE (v${PHP_VER})${NC}" || echo "${RED}○ FAILED${NC}")"
-[ "$INSTALL_REDIS" -eq 1 ] && printf "   %-20s: %b\n" "Redis Status" "$(systemctl is-active --quiet redis-server && echo "${GREEN}● ACTIVE (SHA-256 ACL | Default Off)${NC}" || echo "${RED}○ FAILED${NC}")"
+[ "$INSTALL_REDIS" -eq 1 ] && printf "   %-20s: %b\n" "Redis Status" "$(systemctl is-active --quiet redis-server && echo "${GREEN}● ACTIVE (SHA-256 ACL | Bounded LRU)${NC}" || echo "${RED}○ FAILED${NC}")"
 [ "$INSTALL_WPCLI" -eq 1 ] && printf "   %-20s: %b\n" "WP-CLI Command" "$(command -v wp >/dev/null && echo "${GREEN}● READY (SHA-512 Verified)${NC}" || echo "${RED}○ MISSING${NC}")"
 if [ "$INSTALL_PMA" -eq 1 ] && [ -f "/etc/nginx/conf.d/00-bashboard-phpmyadmin.conf" ]; then
     srv_ip=$(cat /run/bashboard_ip 2>/dev/null || echo "SERVER_IP")

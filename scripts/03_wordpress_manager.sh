@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # BASHBOARD MODULE: [03] WordPress Site Manager (Enterprise TUI Edition)
-# Version:          1.9.1 (Security Audit Hardened: Zero-Root-Write Inside
+# Version:          1.9.2 (Security Audit Hardened: Zero-Root-Write Inside
 #                   Tenant Dirs / LPE Fix, SHA-512 Verified WP-CLI Under nobody,
 #                   FD-Locked Multi-PHP Cron, TMPDIR/sys_temp_dir Sandbox)
 # Architecture:     2-Column Symmetrical TUI | Live Telemetry | Disaster Recovery

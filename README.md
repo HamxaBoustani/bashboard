@@ -1,6 +1,6 @@
 # 🚀 Bashboard: Lightweight Linux VPS & LEMP Control Plane
 
-![Version](https://img.shields.io/badge/Version-1.9.1-blue.svg)
+![Version](https://img.shields.io/badge/Version-1.9.2-blue.svg)
 ![Platform](https://img.shields.io/badge/Platform-Ubuntu_22.04%20|%2024.04%20|%2026.04_LTS%20|%20Debian_11%20|%2012%20|%2013-lightgrey.svg?logo=linux)
 ![Architecture](https://img.shields.io/badge/Architecture-Modular_Bash_TUI_%7C_Zero--Daemon-green.svg)
 ![Security](https://img.shields.io/badge/Security-POSIX_%2B_SHA256_Redis_ACL_%7C_Symlink_Hardened-red.svg)
@@ -19,6 +19,7 @@
 
 ### What Bashboard Is Not & Security Trade-Offs
 * **Not Public Shared Hosting Infrastructure:** Bashboard is not a drop-in replacement for CloudLinux, CageFS, or cPanel when hosting untrusted, hostile third-party customers. It enforces Linux POSIX permissions, Redis ACLs, and PHP pool/CLI sandboxing rather than kernel-level `cgroups v2` resource virtualization or namespace `chroot` jails.
+* **Debian/Ubuntu Exclusive:** Tooling relies on `apt-get`, `www-data`, `/etc/nginx/sites-available`, `/etc/php/*/fpm`, and `ufw`; RHEL-family distributions (`firewalld`, SELinux, `nginx` user) are intentionally unsupported.
 * **`FS_METHOD = 'direct'` Usability Trade-Off:** To allow one-click plugin/theme updates directly from the WordPress dashboard without FTP prompts, `/var/www/$DOMAIN/public_html` is writable by the site's dedicated tenant user (`v_<slug>_<sha8>`). Neighboring sites remain isolated, but an RCE inside a site's plugin can modify files inside that specific site's `public_html`.
 * **Loopback phpMyAdmin (`127.0.0.1:8080`):** phpMyAdmin is hidden from the public internet and rate-limited (`wplogin` zone), but because it listens on `127.0.0.1:8080`, local processes can reach its login page (MariaDB credentials are still required and its isolated `v_pma_sys` pool has zero access to `/var/www/*`).
 
@@ -60,7 +61,7 @@ PHP-FPM Pool & CLI (A)           PHP-FPM Pool & CLI (B)           PHP-FPM Pool (
                                          ▼
                 MariaDB Server (Unix Socket + 32-Bit Hashed DB Users)
                                          ▲
-                Redis Object Cache (Loopback Bind | SHA-256 ACL | default OFF)
+                Redis Object Cache (Loopback Bind | Bounded LRU | SHA-256 ACL)
                 [~site_a_xxxx:*]  ◀── Zero Cross-Tenant Access ──▶  [~site_b_yyyy:*]
 ```
 
@@ -71,15 +72,15 @@ PHP-FPM Pool & CLI (A)           PHP-FPM Pool & CLI (B)           PHP-FPM Pool (
 ```text
 bashboard/
 ├── bashboard.sh                    # Core TUI Monitor, Trusted Module Dispatcher & Event Loop (v1.9.1)
-├── README.md                       # Systems Architecture & Operator Manual
+├── README.md                       # Systems Architecture & Operator Manual (v1.9.2)
 └── scripts/                        # Modular Workload Engines
-    ├── 01_install_lemp.sh          # [1] LEMP, SHA-256 Redis ACLs, SHA-512 WP-CLI, ImageMagick & PMA
-    ├── 02_create_vhost.sh          # [2] VHost Deployer (32-Bit Hash, Root ACME, Root Slowlog, ACL)
-    ├── 03_wordpress_manager.sh     # [3] WP Manager (Zero-Root-Write Tenant Ops, FD-Locked Cron)
-    ├── 04_harden_security.sh       # [4] DevSecOps Hardening (ssh.socket Union, F2B ignoreip, UFW)
-    ├── 06_log_optimizer.sh         # [6] 3-Tier Logrotate Optimizer (Octal-Safe & CVE-2016-1247 Safe)
-    ├── 07_delete_vhost.sh          # [7] Atomic 8-Tier Tenant, Slowlog & Live Redis ACL Purge Engine
-    └── 12_backup_gdrive.sh         # [12] Per-Site Streaming Backup Engine (Min-Keep & Config Tar)
+    ├── 01_install_lemp.sh          # [1] LEMP, Bounded Redis ACLs, SHA-512 WP-CLI, ImageMagick & PMA (v1.9.2)
+    ├── 02_create_vhost.sh          # [2] VHost Deployer (32-Bit Hash, Uploads Deny, SAN-Safe SSL, ACL) (v1.9.2)
+    ├── 03_wordpress_manager.sh     # [3] WP Manager (Zero-Root-Write Tenant Ops, FD-Locked Cron) (v1.9.1)
+    ├── 04_harden_security.sh       # [4] DevSecOps Hardening (ssh.socket Union, Dynamic F2B, sshd -T) (v1.9.2)
+    ├── 06_log_optimizer.sh         # [6] 3-Tier Logrotate Optimizer (Octal-Safe & CVE-2016-1247 Safe) (v1.9.1)
+    ├── 07_delete_vhost.sh          # [7] Atomic 8-Tier Tenant, Slowlog & Live Redis ACL Purge Engine (v1.9.1)
+    └── 12_backup_gdrive.sh         # [12] Per-Site Streaming Backup (SHA-256 rclone, Full DR Tar) (v1.9.2)
 ```
 
 *(Note: Dashboard slots `[5]`, `[10]`, `[11]`, and `[13]` are reserved extension points displayed as `(n/a)` until custom workload scripts are added to `scripts/`.)*
@@ -94,18 +95,19 @@ bashboard/
 
 ### `[1]` LEMP Stack, Redis ACL & phpMyAdmin Provisioner (`01_install_lemp.sh`)
 * **Strict Subshell `run_task()`:** Executes every provisioning function inside an independent `( set -Eeuo pipefail; "$@" )` subshell so `set -e` is never neutralized by `if "$@"`—preventing broken configs (`php-fpm -t` or `nginx -t`) from restarting live services.
-* **Smart Dual-OS Repository Resolver:** Supports Ubuntu `22.04`/`24.04`/`26.04 LTS` and Debian `11`/`12`/`13`. Only adds Ondrej PPA or Sury GPG keyrings if the requested PHP version is absent from native APT repos, and handles PHP `8.5+` built-in `opcache` dynamically with `DPkg::Lock::Timeout=60`.
-* **CIDR-Guarded Cloudflare Real-IP & Shared Root ACME Webroot:** Preserves existing synced `00-cloudflare-realip.conf` ranges on re-runs, validates downloaded IPv4/IPv6 CIDRs against overbroad wildcards (`0.0.0.0/0`..`/7`, `::/0`..`/15`) in `/usr/local/bin/bashboard-update-cf-ips`, and initializes `/var/www/_acme-challenge` (`0755 root:root`).
+* **Smart Dual-OS Repository Resolver & Idempotent `php.ini` Tuning:** Supports Ubuntu `22.04`/`24.04`/`26.04 LTS` and Debian `11`/`12`/`13`. Only adds Ondrej PPA or Sury GPG keyrings if the requested PHP version is absent from native APT repos, handles PHP `8.5+` built-in `opcache` dynamically with `DPkg::Lock::Timeout=60`, and safely updates/appends `php.ini` directives (`cgi.fix_pathinfo=0`, `expose_php = Off`, upload/memory limits).
+* **CIDR-Guarded Cloudflare Real-IP & Shared Root ACME Webroot:** Preserves existing synced `00-cloudflare-realip.conf` ranges on re-runs, validates downloaded IPv4/IPv6 CIDRs against overbroad wildcards (`0.0.0.0/0`..`/7`, `::/0`..`/15`) and private/CGNAT/link-local/ULA ranges (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fe80::`, `fc00::/7`) in `/usr/local/bin/bashboard-update-cf-ips`, and initializes `/var/www/_acme-challenge` (`0755 root:root`).
 * **Zero-Leak MariaDB Provisioning:** Configures dual authentication (`unix_socket OR mysql_native_password`) via `stdin` Heredoc and `MYSQL_PWD` with SQL escaping—never leaking root passwords in `/proc` or logs (`0600`).
 * **ImageMagick `policy.xml` Hardening:** Disables dangerous coders (`EPHEMERAL`, `URL`, `HTTPS`, `HTTP`, `FTP`, `MVG`, `MSL`, `TEXT`, `LABEL`, `PS`, `EPS`, `PDF`, `XPS`) across `/etc/ImageMagick-*/policy.xml`.
-* **SHA-256 ACL-Isolated Redis Engine:** Explicitly binds loopback (`bind 127.0.0.1` / `-::1`), enforces `protected-mode yes`, `supervised systemd`, and `maxmemory-policy allkeys-lru`, disables infrastructure commands globally (`KEYS`, `MONITOR`, `CONFIG`, `SHUTDOWN`, `DEBUG`, `BGSAVE`, `SAVE`, `SLAVEOF`, `REPLICAOF`), disables `user default off`, and stores **SHA-256 password hashes (`#<64-hex>`)** in `/etc/redis/users.acl` (`0640 redis:redis`) while preserving `bashboard_admin` credentials in `/etc/bashboard/redis-admin.cred` (`0600`).
+* **Bounded SHA-256 ACL-Isolated Redis Engine:** Explicitly binds loopback (`bind 127.0.0.1` / `-::1`), enforces `protected-mode yes`, `supervised systemd`, **dynamic `maxmemory`** (12% of RAM, clamped `128mb`–`1024mb`) with `maxmemory-policy allkeys-lru` to prevent OOM kills, disables infrastructure commands globally (`KEYS`, `MONITOR`, `CONFIG`, `SHUTDOWN`, `DEBUG`, `BGSAVE`, `SAVE`, `SLAVEOF`, `REPLICAOF`), disables `user default off`, updates `/etc/redis/users.acl` (`0640 redis:redis`) under `flock` (`/run/bashboard_redis_acl.lock`) with rollback on failed restarts, and stores **SHA-256 password hashes (`#<64-hex>`)** while preserving `bashboard_admin` credentials in `/etc/bashboard/redis-admin.cred` (`0600`).
 * **SHA-512 Verified WP-CLI:** Downloads both `wp-cli.phar` and `wp-cli.phar.sha512`, verifies the 128-hex digest via `sha512sum -c`, and smoke-tests the PHAR strictly as unprivileged `nobody`.
-* **Hardened Loopback phpMyAdmin (`127.0.0.1:8080`):** Installs without Apache bloat, places `location ~ /\.` and `location ~* ^/(?:libraries|setup|templates|locale|sql)` **strictly above** `location ~ \.php$` (guaranteeing `403 Forbidden` on `/setup/index.php`), applies `wplogin` rate limiting, validates `php-fpm -t` before restarting, and isolates execution under `v_pma_sys`.
+* **Hardened Loopback phpMyAdmin (`127.0.0.1:8080`):** Installs without Apache bloat, locks `/var/lib/phpmyadmin` to `0750` (`v_pma_sys:www-data`), places `location ~ /\.`, `location ~* ^/(?:libraries|setup|templates|locale|sql|tmp|vendor)`, and sensitive-extension blocks **strictly above** `location ~ \.php$` (guaranteeing `403 Forbidden` on `/setup/index.php`), applies `wplogin` rate limiting, validates `php-fpm -t` before restarting, and isolates execution under `v_pma_sys`.
 
 ### `[2]` Virtual Host & Tenant Provisioner (`02_create_vhost.sh`)
 * **32-Bit SHA-256 Collision-Resistant Identifiers & Hard Abort:** Generates 8-hex SHA-256 hashes for tenant user (`v_${slug:0:12}_${sha8}`), FPM pool (`${slug:0:20}_${sha8}`), DB (`${slug:0:20}_${sha8}`), and DB user (`u_${slug:0:12}_${sha8}`), and **aborts before provisioning** if the Linux user, group, pool, DB, or DB user already exists (never silently reusing UIDs).
-* **Atomic `set -E` Rollback:** Runs with `set -Eeuo pipefail` (`errtrace`) and explicitly invokes `rollback_on_failure` on `nginx -t` failure so broken configs never stay linked in `sites-enabled`.
-* **Per-Tenant SHA-256 Redis ACLs (Left-to-Right Safe):** Appends `user ${t_user} on #${sha256} ~${prefix}* -@all +@read +@write +@keyspace +@transaction +auth +quit +ping +echo +select +hello -@dangerous -@admin -flushall -flushdb -keys +info` to `/etc/redis/users.acl`, live-loads via `ACL LOAD`, and injects `WP_REDIS_*` constants into `wp-config.php` (`0600`) via environment substitution (zero `/proc` exposure, with `--skip-check` + live `MYSQL_PWD` verification).
+* **Atomic `set -E` Rollback:** Runs with `set -Eeuo pipefail` (`errtrace`), explicitly invokes `rollback_on_failure` on `nginx -t` or WordPress checksum failure, and terminates any staged tenant processes before `userdel`.
+* **Per-Tenant SHA-256 Redis ACLs (`flock`-Safe & Left-to-Right Safe):** Acquires `/run/bashboard_redis_acl.lock` before modifying `/etc/redis/users.acl`, appends `user ${t_user} on #${sha256} ~${prefix}* -@all +@read +@write +@keyspace +@transaction +auth +quit +ping +echo +select +hello -@dangerous -@admin -flushall -flushdb -keys +info`, live-loads via `ACL LOAD`, and injects `WP_REDIS_*` constants into `wp-config.php` (`0600`) via environment substitution (zero `/proc` exposure, with `--skip-check` + live `MYSQL_PWD` verification).
+* **SHA-1 Verified WordPress Staging & Non-Dereferencing Permissions:** Verifies `https://wordpress.org/latest.zip` against `latest.zip.sha1` before extraction and applies `chown -h -P -R` + unprivileged `runuser` `chmod` on `public_html`.
 * **3-Tier Symlink-Immune Logging & Root-Owned ACME Webroot:**
   * `/var/www/$DOMAIN`: `root:$vhost_user` (`0750`) with `www-data` in group `$vhost_user`.
   * `/var/www/$DOMAIN/logs`: `www-data:$vhost_user` (`0750`) — Nginx logs (`nginx_*.log`, `uploads_*.log`) are non-writable by the tenant.
@@ -113,7 +115,7 @@ bashboard/
   * `/var/log/php-fpm/${pool_name}_slow.log`: `root:root` (`0640` inside `0750 root:root`) — isolates the root-written FPM master `slowlog` completely outside tenant control.
   * `/var/www/_acme-challenge`: Shared root-owned (`0755 root:root`) ACME webroot so Certbot renewals never write as `root` inside `public_html`.
   * `/etc/bashboard/sites/${DOMAIN}.state`: Root-owned (`0600`) metadata manifest (stores identifiers only—never plaintext passwords).
-* **Hardened PHP Pool & Nginx VHost:** Disables `exec`, `passthru`, `shell_exec`, `system`, `proc_open`, `popen`, `pcntl_exec`, `pcntl_fork`, `pcntl_signal`, `pcntl_alarm`, `dl`, `putenv`, `show_source`, `highlight_file`, `proc_get_status`, `opcache_get_status`, `opcache_get_configuration`, `posix_kill`, `posix_mkfifo`, `posix_setpgid`, `posix_setsid`, `posix_setuid`, `posix_geteuid`, `posix_getpwuid`. Deploys the HTTP `444` catch-all block, blocks PHP in uploads while preserving nested `expires 30d` caching & security headers, redirects `http://uploads.$DOMAIN` cleanly to `https://uploads.$DOMAIN`, tags `/etc/hosts` lines with `# bashboard-vhost:$DOMAIN`, and installs the injection-safe `/usr/local/bin/domain` switcher.
+* **Hardened PHP Pool, Uploads-Safe Nginx VHost & SAN-Safe SSL Binding:** Disables `exec`, `passthru`, `shell_exec`, `system`, `proc_open`, `popen`, `pcntl_exec`, `pcntl_fork`, `pcntl_signal`, `pcntl_alarm`, `dl`, `putenv`, `show_source`, `highlight_file`, `proc_get_status`, `opcache_get_status`, `opcache_get_configuration`, `posix_kill`, `posix_mkfifo`, `posix_setpgid`, `posix_setsid`, `posix_setuid`, `posix_geteuid`, `posix_getpwuid`. Deploys the HTTP `444` catch-all block, explicitly repeats hidden-file (`/\..`) and sensitive-extension (`php|phtml|phar|bak|old|orig|save|sql|log|swp`) `deny` rules inside `^~ /wp-content/uploads/`, `^~ /uploads/`, and `uploads.$DOMAIN` (preventing `^~` prefix matching from bypassing server-level regex denies), preserves self-signed fallback certs on `uploads.$DOMAIN` (`# bashboard-ssl-uploads`) when excluded from Let's Encrypt DNS verification, tags `/etc/hosts` lines with `# bashboard-vhost:$DOMAIN`, and installs the injection-safe `/usr/local/bin/domain` switcher.
 
 ### `[3]` WordPress Site Manager (`03_wordpress_manager.sh`)
 * **Zero-Root-Write Tenant Operations (Symlink LPE Immune):** Never runs `mkdir`/`chown` as `root` inside tenant-writable `tmp/` or `public_html/`. `wp_run()` validates `tmp/` is not a symlink and creates `tmp/wp-cache` strictly as `runuser -u "$u"`; Options `[2]` (`.maintenance`) and `[7]` (`WP_DEBUG` fallback `sed` + `chmod 600`) execute strictly as `runuser -u "$v_u"`; `enforce_permissions()` uses physical non-dereferencing `chown -h -P -R`.
@@ -121,8 +123,8 @@ bashboard/
 
 ### `[4]` DevSecOps Hardening Engine (`04_harden_security.sh`)
 * **Ubuntu 24.04+ `ssh.socket` & Live Session Port Union:** Aggregates SSH ports from the live `$SSH_CONNECTION` destination port, active `ssh.socket` `Listen` properties (`systemctl show -p Listen`), listening `ss -tlnp` sockets (`sshd`/`ssh.socket`), and `sshd -T` (when `ssh.socket` is inactive)—eliminating socket-activation UFW lockouts.
-* **SSH-Reachable Dual Anti-Lockout Sentinel:** Only allows `PermitRootLogin no` if a non-root sudoer has a valid login shell **and** is SSH-reachable (has `~/.ssh/authorized_keys` or an unlocked `/etc/shadow` password while `PasswordAuthentication != no`).
-* **Operator-Safe Fail2Ban & Allow-First UFW:** Configures `ignoreip = 127.0.0.1/8 ::1 <OPERATOR_IP>` (toggleable via `[6]`), sets `maxretry = 5` (preventing multi-key `ssh-agent` self-bans), validates syntax with `fail2ban-client -t`, verifies `systemctl is-active fail2ban`, and opens UFW allow rules **before** applying `default deny incoming`.
+* **SSH-Reachable Dual Anti-Lockout Sentinel & Precedence Audit:** Scans `sudo`, `wheel`, and `admin` groups so `PermitRootLogin no` is only permitted if a non-root sudoer has a valid login shell **and** is SSH-reachable (`authorized_keys` or unlocked password while `PasswordAuthentication != no`). Backs up any existing `00-bashboard-hardening.conf` prior to editing, reloads `ssh.socket` without dropping sockets, and audits effective `sshd -T` output to detect custom `sshd_config` `Include` ordering issues.
+* **Dynamic Fail2Ban `banaction` & Allow-First UFW:** Configures `ignoreip = 127.0.0.1/8 ::1 <OPERATOR_IP>` (toggleable via `[6]`), sets `maxretry = 5` (preventing multi-key `ssh-agent` self-bans), dynamically selects `ufw` when active or falls back to `nftables-multiport`/`iptables-multiport` when UFW is inactive (avoiding silent no-op bans), validates syntax with `fail2ban-client -t`, verifies `systemctl is-active fail2ban`, and opens UFW allow rules **before** enforcing `ufw --force enable`.
 
 ### `[6]` Log Rotation Optimizer (`06_log_optimizer.sh`)
 * **3-Tier Sync & Octal-Safe Arithmetic:** Synchronizes Nginx (`logs/`), Worker PHP (`logs/php/` + legacy v1.8 flat `logs/php_*.log` fallback), and Root Master Slowlog (`/var/log/php-fpm/`) drop-ins, uses base-10 arithmetic (`10#`) so inputs like `08`/`09` never crash, and defaults `Force Rotate & Vacuum` (`[3]`) to `OFF` so routine policy syncs do not burn log history.
@@ -131,8 +133,9 @@ bashboard/
 * **Resilient 8-Tier Dismantling:** Filters out `html` and `_acme-challenge`, enforces strict FQDN validation before any `rm -rf`, never aborts mid-purge if Nginx is inactive or `reload` warns, revokes Redis ACLs live (preserving `redis:redis 0640`), removes `/var/log/php-fpm/*_slow.log*`, removes tagged `# bashboard-vhost:$TARGET_SITE` `/etc/hosts` entries, and reports `DROP DATABASE` failures explicitly instead of swallowing them.
 
 ### `[12]` Automated Google Drive Backup Engine (`12_backup_gdrive.sh`)
+* **SHA-256 Verified `rclone` Provisioner:** Installs `rclone` strictly from `downloads.rclone.org` after verifying the architecture archive against official `SHA256SUMS` (never `curl | bash`).
 * **Fail-Loud Guard & Minimum Snapshot Retention (`MIN_KEEP_SNAPSHOTS=3`):** Increments `FAILED_COUNT` if any site with `public_html` lacks a valid root-owned `.state` file (or a WordPress site has empty/invalid `DB_NAME`), immediately blocking remote pruning. When pruning runs (`UPLOADED_COUNT > 0 && FAILED_COUNT == 0`), the newest `MIN_KEEP_SNAPSHOTS` folders are **always preserved regardless of age**, and zero-artifact runs exit non-zero instead of reporting false success.
-* **Per-Site Streaming + Control-Plane Config Archive:** Streams each site's `.sql.gz` and `.tar.gz` and immediately frees local staging space, plus archives `/etc/bashboard/sites`, `/etc/bashboard/backup.conf`, Nginx vhosts/`conf.d`, FPM pools, logrotate drop-ins, and Bashboard crons into `server_configs_<ts>.tar.gz`. Tier-2 DB fallback reads credentials via sandboxed `wp config get` (zero root `chown` inside `tmp/`) and dumps via `MYSQL_PWD` supporting host, port, and socket syntax.
+* **Per-Site Streaming, Diagnostic Errors & Full DR Control-Plane Archive:** Streams each site's `.sql.gz` and `.tar.gz` and immediately frees local staging space (`find ... -mindepth 1 -delete`), captures real `tar`/`mariadb-dump` `stderr` on failures instead of silencing diagnostics, plus archives `/etc/bashboard/sites`, `backup.conf`, `redis-admin.cred`, `/etc/redis/users.acl`, Nginx `sites-available`/`conf.d`/`snippets`/`ssl`, `/etc/letsencrypt`, FPM pools, logrotate drop-ins, security configs (`sysctl`/`sshd`/`fail2ban`), and Bashboard crons into `server_configs_<ts>.tar.gz`. Tier-2 DB fallback reads credentials via sandboxed `wp config get` (zero root `chown` inside `tmp/`) and dumps via `MYSQL_PWD` supporting IPv4, IPv6 (`[::1]:port`), and socket syntax.
 
 ---
 
@@ -148,9 +151,11 @@ bashboard/
 | `/var/log/php-fpm/*_slow.log` | `02` / `07` | Root-owned (`0640` in `0750 root:root`) FPM master slowlogs. |
 | `/run/bashboard.lock` | `bashboard.sh` | Exclusive `flock` (FD 200) preventing concurrent dashboard sessions. |
 | `/run/bashboard_backup.lock` | `12_backup_gdrive.sh` | Exclusive `flock` (FD 201) preventing concurrent manual and cron backups. |
+| `/run/bashboard_redis_acl.lock` | `01` / `02` | Exclusive `flock` (FD 202) serializing `/etc/redis/users.acl` updates. |
 | `/run/bashboard_ip` | `bashboard.sh` | Cached public IPv4 (kernel NICs first, 300s auto-expiry on failed lookups). |
 | `/var/log/bashboard*.log` | `core` / `01` / `02` / `12` | Root-restricted (`0600`) audit, install, SSL, and nightly backup logs. |
 | `/usr/local/bin/wp` | `01` / `03` | SHA-512 verified WP-CLI PHAR binary (`0755`). |
+| `/usr/local/bin/rclone` | `12_backup_gdrive.sh` | SHA-256 verified `rclone` binary (`0755`) if not already installed. |
 | `/usr/local/bin/domain` | `02_create_vhost.sh` | Hardened CLI helper to enter a site's isolated tenant shell (`domain <site>`). |
 | `/usr/local/bin/bashboard-update-cf-ips` | `01_install_lemp.sh` | CIDR-validated Cloudflare Real-IP synchronizer (monthly cron). |
 | `/usr/local/bin/bashboard-cron-runner` | `03_wordpress_manager.sh` | FD-locked, Multi-PHP, `TMPDIR`-sandboxed WP-Cron & Action Scheduler runner. |
@@ -162,7 +167,7 @@ bashboard/
 | `/etc/ImageMagick-*/policy.xml` | `01_install_lemp.sh` | Hardened ImageMagick policy blocking delegate/Ghostscript RCE coders. |
 | `/etc/sysctl.d/99-bashboard-security.conf` | `04_harden_security.sh` | Kernel network and VFS security parameters. |
 | `/etc/ssh/sshd_config.d/00-bashboard-hardening.conf` | `04_harden_security.sh` | First-match OpenSSH daemon hardening directives. |
-| `/etc/fail2ban/jail.d/00-bashboard.conf` | `04_harden_security.sh` | SSH intrusion prevention rules (`ignoreip`, `maxretry=5`, `ufw` banaction). |
+| `/etc/fail2ban/jail.d/00-bashboard.conf` | `04_harden_security.sh` | SSH intrusion prevention rules (`ignoreip`, `maxretry=5`, dynamic `banaction`). |
 | `/etc/systemd/journald.conf.d/99-bashboard-limits.conf` | `06_log_optimizer.sh` | Systemd journal storage ceiling configuration. |
 | `/etc/cron.d/bashboard-*` | `01` / `03` / `12` | Automated Cloudflare IP sync, 5m per-site WP-Cron, and 03:00 AM backup jobs. |
 
@@ -214,7 +219,7 @@ ssh -L 8081:127.0.0.1:8080 your_ssh_user@YOUR_SERVER_IP
 ```
 Open `http://localhost:8081` in your local browser and log in with any site's database credentials (from `wp-config.php` or the Module `[2]` summary) or your MariaDB administrative account.
 
-### 3. Google Drive Off-Site Backup Setup (`rclone` + Recommended E2EE)
+### 3. Google Drive Off-Site Backup Setup (`rclone` + Strongly Recommended E2EE)
 > ⚠️ Always run `sudo rclone config` as **root** so config saves to `/root/.config/rclone/rclone.conf`.
 
 1. Run `sudo rclone config` -> `n` (New remote) -> Name: **`bashboard-gdrive`** -> Storage: **`drive`**.
@@ -227,7 +232,7 @@ Open `http://localhost:8081` in your local browser and log in with any site's da
 5. Launch `./bashboard.sh` -> **`[12]`** -> set retention (`[4]`), run an immediate test (`[9]`), and install the 03:00 AM nightly cron (`[8]`). Settings persist in `/etc/bashboard/backup.conf`.
 
 > 🔐 **Strongly Recommended (Client-Side Encryption via `rclone crypt`):**
-> Because web archives contain `wp-config.php` and database dumps contain user data, wrap your Google Drive remote with `rclone crypt` (e.g., create remote `bashboard-gdrive-crypt` pointing to `bashboard-gdrive:bashboard-encrypted`), then set `RCLONE_REMOTE=bashboard-gdrive-crypt` inside `/etc/bashboard/backup.conf`.
+> Because web archives contain `wp-config.php`, database dumps contain user data, and `server_configs_<ts>.tar.gz` contains TLS private keys and `/etc/bashboard/redis-admin.cred`, wrap your Google Drive remote with `rclone crypt` (e.g., create remote `bashboard-gdrive-crypt` pointing to `bashboard-gdrive:bashboard-encrypted`), then set `RCLONE_REMOTE=bashboard-gdrive-crypt` inside `/etc/bashboard/backup.conf`.
 
 ### 4. Static Media Subdomain (`uploads.domain.com`)
 When Option `[4] Uploads Subdomain` is enabled in Module `[2]`:
@@ -242,12 +247,12 @@ Keep new domains set to **DNS Only (Grey Cloud)** while running Module `[2]` so 
 ## 📋 Recommended Provisioning Workflow
 
 ```text
-[Step 1] Option [1]  -> Provision LEMP Stack (Nginx, MariaDB, PHP-FPM, SHA-256 Redis ACL, WP-CLI, PMA)
-[Step 2] Option [4]  -> Enforce Security Hardening (ssh.socket UFW, Fail2Ban ignoreip, Sysctl, SSH)
+[Step 1] Option [1]  -> Provision LEMP Stack (Nginx, MariaDB, PHP-FPM, Bounded Redis ACL, WP-CLI, PMA)
+[Step 2] Option [4]  -> Enforce Security Hardening (ssh.socket UFW, Dynamic Fail2Ban, Sysctl, SSH)
 [Step 3] Option [2]  -> Deploy Virtual Host (32-Bit Hash Tenant, Root ACME, Root Slowlog, Redis ACL)
 [Step 4] Option [3]  -> WordPress Manager (Enable 5m Multi-PHP System WP-Cron, Verify Checksums)
 [Step 5] Option [6]  -> Log Optimizer (Sync 3-Tier Logrotate Policies & Cap Journald)
-[Step 6] Option [12] -> Configure Google Drive Backup (Verify rclone & Enable 03:00 AM Cron)
+[Step 6] Option [12] -> Configure Google Drive Backup (Verify SHA-256 rclone & Enable 03:00 AM Cron)
 ```
 
 ---
@@ -268,17 +273,21 @@ sudo ls -ld /var/www/example.com /var/www/example.com/logs /var/www/example.com/
 sudo -u v_example_com_xxxxxxxx ln -s /etc/passwd /var/www/example.com/logs/nginx_error.log   # Must fail: Permission denied
 sudo logrotate -f /etc/logrotate.d/vhost-example.com                                        # Must exit 0 cleanly
 
-# 3. Verify SHA-256 Redis ACL Isolation
+# 3. Verify Bounded SHA-256 Redis ACL Isolation
 redis-cli PING                                                                              # Must return: NOAUTH
+grep -E '^(maxmemory|maxmemory-policy)' /etc/redis/redis.conf                               # Bounded LRU ceiling present
 sudo bash -c 'source /etc/bashboard/redis-admin.cred && REDISCLI_AUTH="$REDIS_ADMIN_PASS" redis-cli --user "$REDIS_ADMIN_USER" PING'
 # Expected: PONG (and /etc/redis/users.acl contains #<64-hex> hashes, never plaintext passwords)
 
-# 4. Verify phpMyAdmin /setup/index.php Block, Uploads PHP Denial & XML-RPC Block
+# 4. Verify phpMyAdmin /setup Block, Uploads Sensitive-File Denial & XML-RPC Block
 curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8080/setup/index.php              # Must return: 403
+curl -k -s -o /dev/null -w "%{http_code}\n" https://example.com/wp-content/uploads/test.sql # Must return: 403
+curl -k -s -o /dev/null -w "%{http_code}\n" https://example.com/wp-content/uploads/.env     # Must return: 403
 curl -k -s -o /dev/null -w "%{http_code}\n" https://example.com/xmlrpc.php                  # Must return: 403
 
-# 5. Verify ImageMagick Hardening & Dashboard EOF Safety
+# 5. Verify ImageMagick Hardening, Fail2Ban & Dashboard EOF Safety
 grep -E 'pattern="(EPHEMERAL|MVG|PDF|PS)"' /etc/ImageMagick-*/policy.xml
+sudo fail2ban-client status sshd
 sudo /opt/bashboard/bashboard.sh </dev/null && echo "✅ CLEAN EOF EXIT"
 ```
 
@@ -287,7 +296,7 @@ sudo /opt/bashboard/bashboard.sh </dev/null && echo "✅ CLEAN EOF EXIT"
 ## 🚨 Troubleshooting & Disaster Recovery
 
 ### 1. Manual Site Restoration from Google Drive Backup
-Because `logs/` and `tmp/` are excluded from web archives to avoid bloat, recreate the empty runtime directories after extracting a backup:
+Because `logs/` and `tmp/` are excluded from web archives to avoid bloat, recreate the empty runtime directories after extracting a backup (`server_configs_<ts>.tar.gz` also contains Nginx vhosts, snippets, SSL certs, FPM pools, Redis ACLs, and `/etc/bashboard/sites/*.state` for bare-metal DR):
 ```bash
 # 1. List available snapshots & download a site's archive + DB dump
 sudo rclone lsd bashboard-gdrive:bashboard-backups/

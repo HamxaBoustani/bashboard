@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # BASHBOARD MODULE: [04] Enterprise Security Hardening (TUI Edition)
-# Version:          1.9.1 (Security Audit Hardened: Ubuntu 24.04+ ssh.socket &
-#                   Active Session Port Union, Fail2Ban Operator ignoreip &
-#                   maxretry=5 + Syntax Check, SSH-Reachable Sudoer Sentinel)
+# Version:          1.9.2 (Security Audit Hardened: Dynamic Fail2Ban banaction
+#                   Fallback when UFW Inactive, Effective sshd -T Precedence
+#                   Audit + Config Backup Rollback, Ubuntu 24.04+ ssh.socket &
+#                   Active Session Port Union, SSH-Reachable Sudoer Sentinel)
 # Architecture:     Interactive DevSecOps Panel | Zero-Lockout | CIS Aligned
 # Platform:         Debian 11/12/13, Ubuntu 22.04/24.04/26.04 LTS
 # ==============================================================================
@@ -115,11 +116,16 @@ get_ssh_password_auth() {
 
 # Anti-Lockout Gate 1: Verify at least one non-root sudoer exists AND can actually log in via SSH
 has_active_sudoer() {
-    local u sh uhome pass_hash pw_auth
+    local u sh uhome pass_hash pw_auth candidates
     pw_auth=$(get_ssh_password_auth)
 
-    for u in $(getent group sudo 2>/dev/null | awk -F: '{print $4}' | tr ',' ' ') \
-             $(getent group wheel 2>/dev/null | awk -F: '{print $4}' | tr ',' ' '); do
+    candidates=$( {
+        getent group sudo 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n'
+        getent group wheel 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n'
+        getent group admin 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n'
+    } | sort -u )
+
+    for u in $candidates; do
         if [ -n "$u" ] && [ "$u" != "root" ] && id -u "$u" >/dev/null 2>&1; then
             sh=$(getent passwd "$u" | cut -d: -f7)
             uhome=$(getent passwd "$u" | cut -d: -f6)
@@ -243,7 +249,7 @@ draw_security_tui() {
     fi
 
     echo -e "${CYAN}┌────────────────────────────────────────────────────────────────────────────────────────────┐${NC}"
-    printf "   🚀 ${BOLD}${WHITE}%-50s${NC}    ${GREEN}Module: %-25s${NC}\n" "BASHBOARD SECURITY (V1.9.1)" "Hardening & Firewall TUI"
+    printf "   🚀 ${BOLD}${WHITE}%-50s${NC}    ${GREEN}Module: %-25s${NC}\n" "BASHBOARD SECURITY (V1.9.2)" "Hardening & Firewall TUI"
     echo -e "${CYAN}├────────────────────────────────────────────────────────────────────────────────────────────┤${NC}"
     echo -e "   📋 ${PURPLE}${BOLD}DEFENSE MATRIX & CURRENT POSTURE${NC}"
     echo -e "      Toggle protection layers below to prepare and apply server hardening."
@@ -391,6 +397,7 @@ fi
 # ------------------------------------------------------------------------------
 # 6.2 OPENSSH DAEMON POLICIES (First-Match-Wins Priority & Dual Anti-Lockout)
 # ------------------------------------------------------------------------------
+SSH_EFFECTIVE_POLICY=""
 if [ "$APPLY_SSH" -eq 1 ]; then
     echo -e "\n${BLUE}--- [2/4] Securing OpenSSH Daemon Configuration ---${NC}"
     SSH_DROPIN_DIR="/etc/ssh/sshd_config.d"
@@ -407,6 +414,11 @@ if [ "$APPLY_SSH" -eq 1 ]; then
     fi
 
     SSHD_HARDENING_FILE="$SSH_DROPIN_DIR/00-bashboard-hardening.conf"
+    SSHD_BACKUP_FILE=""
+    if [ -f "$SSHD_HARDENING_FILE" ] && [ ! -L "$SSHD_HARDENING_FILE" ]; then
+        SSHD_BACKUP_FILE=$(mktemp /run/sshd_hardening_bak_XXXXXX.conf)
+        cp -a "$SSHD_HARDENING_FILE" "$SSHD_BACKUP_FILE"
+    fi
 
     cat > "$SSHD_HARDENING_FILE" <<EOF
 # Bashboard DevSecOps Baseline (First-Match Precedence)
@@ -420,18 +432,30 @@ PermitRootLogin ${SSH_ROOT_POLICY}
 EOF
 
     if sshd -t >/dev/null 2>&1; then
+        [ -n "$SSHD_BACKUP_FILE" ] && rm -f "$SSHD_BACKUP_FILE"
         systemctl daemon-reload 2>/dev/null || true
         if systemctl is-active --quiet ssh 2>/dev/null; then
             systemctl reload ssh 2>/dev/null || systemctl restart ssh 2>/dev/null || true
         elif systemctl is-active --quiet sshd 2>/dev/null; then
             systemctl reload sshd 2>/dev/null || systemctl restart sshd 2>/dev/null || true
         elif systemctl is-active --quiet ssh.socket 2>/dev/null; then
-            systemctl reload-or-restart ssh.socket 2>/dev/null || true
+            systemctl reload ssh.socket 2>/dev/null || true
         fi
-        echo -e "   ${GREEN}✅ OpenSSH daemon secured with policy: ${YELLOW}${SSH_ROOT_POLICY}${NC}"
+
+        SSH_EFFECTIVE_POLICY=$(sshd -T 2>/dev/null | awk '/^permitrootlogin/ {print tolower($2)}' || true)
+        if [ -n "$SSH_EFFECTIVE_POLICY" ] && [ "$SSH_EFFECTIVE_POLICY" != "$SSH_ROOT_POLICY" ]; then
+            echo -e "   ${YELLOW}⚠️  [WARNING] Effective sshd PermitRootLogin is '${SSH_EFFECTIVE_POLICY}' (expected '${SSH_ROOT_POLICY}').${NC}" >&2
+            echo -e "   ${GRAY}Check /etc/ssh/sshd_config to ensure 'Include /etc/ssh/sshd_config.d/*.conf' appears before earlier directives.${NC}" >&2
+        else
+            echo -e "   ${GREEN}✅ OpenSSH daemon secured with policy: ${YELLOW}${SSH_ROOT_POLICY}${NC}"
+        fi
     else
-        echo -e "   ${RED}❌ OpenSSH syntax test failed! Reverting drop-in config to prevent lockout.${NC}" >&2
-        rm -f "$SSHD_HARDENING_FILE"
+        echo -e "   ${RED}❌ OpenSSH syntax test failed! Restoring previous config to prevent lockout.${NC}" >&2
+        if [ -n "$SSHD_BACKUP_FILE" ] && [ -f "$SSHD_BACKUP_FILE" ]; then
+            mv -f "$SSHD_BACKUP_FILE" "$SSHD_HARDENING_FILE"
+        else
+            rm -f "$SSHD_HARDENING_FILE"
+        fi
     fi
 fi
 
@@ -459,14 +483,15 @@ if [ "$APPLY_UFW" -eq 1 ]; then
     ufw default deny incoming >/dev/null 2>&1
     ufw default allow outgoing >/dev/null 2>&1
 
-    echo "y" | ufw enable >/dev/null 2>&1 || true
+    ufw --force enable >/dev/null 2>&1 || true
     echo -e "   ${GREEN}✅ UFW active: Ports ${SSH_PORTS_CSV}/tcp (SSH), 80/tcp (HTTP), 443/tcp (HTTPS) confirmed open.${NC}"
 fi
 
 # ------------------------------------------------------------------------------
-# 6.4 FAIL2BAN INTRUSION PREVENTION (ignoreip, maxretry=5, Syntax & Health Verified)
+# 6.4 FAIL2BAN INTRUSION PREVENTION (Dynamic banaction, ignoreip, maxretry=5)
 # ------------------------------------------------------------------------------
 F2B_OK=0
+F2B_BANACTION=""
 if [ "$APPLY_FAIL2BAN" -eq 1 ]; then
     echo -e "\n${BLUE}--- [4/4] Deploying Fail2Ban Intrusion Prevention System ---${NC}"
     if ! command -v fail2ban-client >/dev/null 2>&1; then
@@ -482,6 +507,15 @@ if [ "$APPLY_FAIL2BAN" -eq 1 ]; then
         F2B_BACKEND="systemd"
     fi
 
+    # Never set banaction=ufw when UFW is inactive (bans would silently fail)
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qw active; then
+        F2B_BANACTION="ufw"
+    elif command -v nft >/dev/null 2>&1 && [ -f "/etc/fail2ban/action.d/nftables-multiport.conf" ]; then
+        F2B_BANACTION="nftables-multiport"
+    else
+        F2B_BANACTION="iptables-multiport"
+    fi
+
     mkdir -p /etc/fail2ban/jail.d
 
     F2B_IGNOREIP="127.0.0.1/8 ::1"
@@ -495,7 +529,7 @@ ignoreip = ${F2B_IGNOREIP}
 bantime  = 1h
 findtime = 10m
 maxretry = 5
-banaction = ufw
+banaction = ${F2B_BANACTION}
 
 [sshd]
 enabled  = true
@@ -508,7 +542,7 @@ EOF
     systemctl enable fail2ban >/dev/null 2>&1 || true
     if fail2ban-client -t >/dev/null 2>&1 && systemctl restart fail2ban >/dev/null 2>&1 && systemctl is-active --quiet fail2ban 2>/dev/null; then
         F2B_OK=1
-        echo -e "   ${GREEN}✅ Fail2Ban operational (Backend: ${F2B_BACKEND}, Ports: ${SSH_PORTS_CSV}, ignoreip: ${F2B_IGNOREIP}).${NC}"
+        echo -e "   ${GREEN}✅ Fail2Ban operational (Backend: ${F2B_BACKEND}, BanAction: ${F2B_BANACTION}, Ports: ${SSH_PORTS_CSV}).${NC}"
     else
         echo -e "   ${RED}❌ [ERROR] Fail2Ban config test or start failed! Inspect logs: journalctl -u fail2ban -n 20${NC}" >&2
     fi
@@ -521,11 +555,13 @@ echo -e "\n${GREEN}=============================================================
 echo -e "   🛡️  HARDENING BASELINE APPLIED"
 echo -e "==================================================================${NC}"
 [ "$APPLY_SYSCTL" -eq 1 ] && printf "   %-22s: %b\n" "Kernel Hardening" "${GREEN}Active (/etc/sysctl.d/99-bashboard-security.conf)${NC}"
-[ "$APPLY_SSH" -eq 1 ] && printf "   %-22s: %b\n" "OpenSSH Policy" "${GREEN}PermitRootLogin ${SSH_ROOT_POLICY} (Ports ${SSH_PORTS_CSV})${NC}"
+if [ "$APPLY_SSH" -eq 1 ]; then
+    printf "   %-22s: %b\n" "OpenSSH Policy" "${GREEN}PermitRootLogin ${SSH_EFFECTIVE_POLICY:-$SSH_ROOT_POLICY} (Ports ${SSH_PORTS_CSV})${NC}"
+fi
 [ "$APPLY_UFW" -eq 1 ] && printf "   %-22s: %b\n" "Firewall Status" "${GREEN}$(ufw status 2>/dev/null | head -n 1)${NC}"
 if [ "$APPLY_FAIL2BAN" -eq 1 ]; then
     if [ "$F2B_OK" -eq 1 ]; then
-        printf "   %-22s: %b\n" "Fail2Ban IPS" "${GREEN}active (maxretry=5 | ignoreip configured)${NC}"
+        printf "   %-22s: %b\n" "Fail2Ban IPS" "${GREEN}active (${F2B_BANACTION} | maxretry=5)${NC}"
     else
         printf "   %-22s: %b\n" "Fail2Ban IPS" "${RED}FAILED (check journalctl -u fail2ban)${NC}"
     fi

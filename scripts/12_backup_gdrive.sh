@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # BASHBOARD MODULE: [12] Automated Google Drive Backup Engine
-# Version:          1.9.1 (Security Audit Hardened: Fail-Loud Missing State Guard,
-#                   Minimum Snapshot Count Retention (MIN_KEEP=3), Zero-Root-Chown
-#                   Tier-2 DB Fallback, Control-Plane Config Archive, Octal-Safe)
+# Version:          1.9.2 (Security Audit Hardened: SHA-256 Verified rclone
+#                   Install, Full DR Control-Plane Archive incl. Snippets/SSL/
+#                   Redis-ACL, Diagnostic tar/dump Error Reporting, IPv6 DB_HOST
+#                   Parser, Fail-Loud Missing State Guard, MIN_KEEP=3 Retention)
 # Architecture:     Interactive TUI & Headless Cron | Disaster Recovery Suite
 # Platform:         Debian 11/12/13, Ubuntu 22.04/24.04/26.04 LTS
 # ==============================================================================
@@ -56,7 +57,11 @@ fi
 readonly SELF_PATH="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )/$(basename "${BASH_SOURCE[0]}")"
 readonly BACKUP_CONF="/etc/bashboard/backup.conf"
 readonly STAGING_VAULT="/var/backups/bashboard/gdrive-staging"
-readonly BACKUP_LOCK="/run/bashboard_backup.lock"
+if [ -d "/run" ]; then
+    readonly BACKUP_LOCK="/run/bashboard_backup.lock"
+else
+    readonly BACKUP_LOCK="/var/run/bashboard_backup.lock"
+fi
 readonly DISABLED_CLI_FUNCS="exec,passthru,shell_exec,system,proc_open,popen,pcntl_exec,pcntl_fork,pcntl_signal,pcntl_alarm,dl,putenv,show_source,highlight_file,proc_get_status,opcache_get_status,opcache_get_configuration,posix_kill,posix_mkfifo,posix_setpgid,posix_setsid,posix_setuid,posix_geteuid,posix_getpwuid"
 
 RCLONE_REMOTE="bashboard-gdrive"
@@ -103,14 +108,63 @@ EOF
 load_backup_conf
 
 ensure_rclone() {
-    if ! command -v rclone >/dev/null 2>&1; then
-        echo -e "${YELLOW}rclone is not installed. Installing official binary...${NC}"
-        curl -fsSL https://rclone.org/install.sh | bash >/dev/null 2>&1 || {
-            echo -e "${RED}❌ Failed to install rclone. Install manually and re-run.${NC}" >&2
-            exit 1
-        }
-        echo -e "${GREEN}✅ rclone successfully installed.${NC}"
+    if command -v rclone >/dev/null 2>&1; then
+        return 0
     fi
+
+    echo -e "${YELLOW}rclone is not installed. Downloading & SHA-256 verifying official binary...${NC}"
+
+    if ! command -v unzip >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -qq >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y -qq unzip >/dev/null 2>&1 || true
+    fi
+
+    local arch r_arch
+    arch=$(uname -m)
+    case "$arch" in
+        x86_64|amd64)   r_arch="amd64" ;;
+        aarch64|arm64)  r_arch="arm64" ;;
+        armv7l)         r_arch="arm-v7" ;;
+        i386|i686)      r_arch="386" ;;
+        *)
+            echo -e "${RED}❌ Unsupported CPU architecture for automated rclone install: $arch${NC}" >&2
+            exit 1
+            ;;
+    esac
+
+    local pkg_zip="rclone-current-linux-${r_arch}.zip"
+    local tmp_dir expected_sha rclone_bin
+    tmp_dir=$(mktemp -d /tmp/rclone_inst_XXXXXX)
+    chmod 700 "$tmp_dir"
+
+    if curl -fsSL -o "${tmp_dir}/${pkg_zip}" "https://downloads.rclone.org/${pkg_zip}" \
+        && curl -fsSL -o "${tmp_dir}/SHA256SUMS" "https://downloads.rclone.org/SHA256SUMS"; then
+
+        expected_sha=$(awk -v f="$pkg_zip" '$2 == f {print $1; exit}' "${tmp_dir}/SHA256SUMS" | tr -d '[:space:]')
+        if [[ ! "$expected_sha" =~ ^[0-9a-fA-F]{64}$ ]] || ! (cd "$tmp_dir" && echo "${expected_sha}  ${pkg_zip}" | sha256sum -c - >/dev/null 2>&1); then
+            rm -rf "$tmp_dir"
+            echo -e "${RED}❌ [FATAL] rclone SHA-256 verification FAILED! Aborting installation.${NC}" >&2
+            exit 1
+        fi
+
+        unzip -q "${tmp_dir}/${pkg_zip}" -d "$tmp_dir"
+        rclone_bin=$(find "$tmp_dir" -maxdepth 2 -type f -name "rclone" | head -n1 || true)
+        if [ -n "$rclone_bin" ] && [ -f "$rclone_bin" ]; then
+            [ -L /usr/local/bin/rclone ] && rm -f /usr/local/bin/rclone
+            chown root:root "$rclone_bin"
+            chmod 755 "$rclone_bin"
+            mv -f "$rclone_bin" /usr/local/bin/rclone
+            rm -rf "$tmp_dir"
+            if rclone version >/dev/null 2>&1; then
+                echo -e "${GREEN}✅ rclone installed and SHA-256 verified.${NC}"
+                return 0
+            fi
+        fi
+    fi
+
+    rm -rf "$tmp_dir"
+    echo -e "${RED}❌ Failed to install SHA-256 verified rclone. Install manually and re-run.${NC}" >&2
+    exit 1
 }
 ensure_rclone
 
@@ -145,10 +199,10 @@ draw_backup_tui() {
     remote_status=$(check_rclone_remote)
 
     echo -e "${CYAN}┌────────────────────────────────────────────────────────────────────────────────────────────┐${NC}"
-    printf "   🚀 ${BOLD}${WHITE}%-50s${NC}    ${GREEN}Module: %-25s${NC}\n" "BASHBOARD BACKUP SUITE (V1.9.1)" "Google Drive Sync Engine"
+    printf "   🚀 ${BOLD}${WHITE}%-50s${NC}    ${GREEN}Module: %-25s${NC}\n" "BASHBOARD BACKUP SUITE (V1.9.2)" "Google Drive Sync Engine"
     echo -e "${CYAN}├────────────────────────────────────────────────────────────────────────────────────────────┤${NC}"
     echo -e "   📋 ${PURPLE}${BOLD}OFF-SITE DISASTER RECOVERY & CLOUD SYNC MATRIX${NC}"
-    echo -e "      Per-site streaming engine + Server Config archive (Always preserves >= ${MIN_KEEP_SNAPSHOTS} snapshots)."
+    echo -e "      Per-site streaming engine + Full DR Config archive (Always keeps >= ${MIN_KEEP_SNAPSHOTS} snapshots)."
     echo -e "${CYAN}├────────────────────────────────────────────────────────────────────────────────────────────┤${NC}"
 
     printf "      %-24s: %-26b ${COL_MID}${GRAY}│${NC} Action   : ${CYAN}[1] Configure Remote${NC}\n" "Google Drive Remote" "$remote_status"
@@ -281,7 +335,7 @@ mkdir -p "$STAGING_VAULT"
 chmod 700 "$STAGING_VAULT"
 
 cleanup_staging() {
-    rm -rf "${STAGING_VAULT:?}"/*
+    find "$STAGING_VAULT" -mindepth 1 -delete 2>/dev/null || true
 }
 trap cleanup_staging EXIT
 
@@ -325,6 +379,7 @@ tier2_wp_db_dump() {
     local php_ver="$4"
     local db_name="$5"
     local dump_file="$6"
+    local err_file="$7"
 
     command -v wp >/dev/null 2>&1 || return 1
     [[ "$vhost_user" =~ ^v_[a-z0-9_]+$ ]] && [ "$vhost_user" != "v_pma_sys" ] || return 1
@@ -361,9 +416,20 @@ tier2_wp_db_dump() {
     [[ -n "$site_db_user" && -n "$site_db_pass" ]] || return 1
 
     local dump_conn_args=()
-    local db_host_part="${site_db_host%%:*}"
+    local db_host_part="localhost"
     local db_extra_part=""
-    [[ "$site_db_host" == *:* ]] && db_extra_part="${site_db_host#*:}"
+
+    if [[ "$site_db_host" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+        db_host_part="${BASH_REMATCH[1]}"
+        db_extra_part="${BASH_REMATCH[2]}"
+    elif [[ "$site_db_host" =~ ^\[([^\]]+)\]$ ]]; then
+        db_host_part="${BASH_REMATCH[1]}"
+    elif [[ "$site_db_host" == *:* ]]; then
+        db_host_part="${site_db_host%%:*}"
+        db_extra_part="${site_db_host#*:}"
+    elif [[ -n "$site_db_host" ]]; then
+        db_host_part="$site_db_host"
+    fi
 
     dump_conn_args+=( -h "${db_host_part:-localhost}" )
     if [[ "$db_extra_part" =~ ^[0-9]+$ ]]; then
@@ -373,7 +439,7 @@ tier2_wp_db_dump() {
     fi
 
     MYSQL_PWD="$site_db_pass" "$DUMP_BIN" --single-transaction --quick --routines --triggers \
-        "${dump_conn_args[@]}" -u "$site_db_user" "$db_name" 2>/dev/null | gzip -c > "$dump_file"
+        "${dump_conn_args[@]}" -u "$site_db_user" "$db_name" 2>"$err_file" | gzip -c > "$dump_file"
 }
 
 shopt -s nullglob
@@ -431,10 +497,11 @@ if [ "$BACKUP_DATABASES" -eq 1 ]; then
         fi
 
         dump_file="${STAGING_VAULT}/${domain}_db_${TIMESTAMP}.sql.gz"
+        dump_err_file=$(mktemp "${STAGING_VAULT}/dump_err_XXXXXX")
         echo -e "   Dumping database \`${YELLOW}$db_name\` (Site: $domain)..."
 
         dump_ok=0
-        if "$DUMP_BIN" --single-transaction --quick --routines --triggers -u root "$db_name" 2>/dev/null | gzip -c > "$dump_file"; then
+        if "$DUMP_BIN" --single-transaction --quick --routines --triggers -u root "$db_name" 2>"$dump_err_file" | gzip -c > "$dump_file"; then
             if [ -f "$dump_file" ] && [ "$(stat -c '%s' "$dump_file" 2>/dev/null || echo 0)" -gt 64 ]; then
                 dump_ok=1
             fi
@@ -442,7 +509,7 @@ if [ "$BACKUP_DATABASES" -eq 1 ]; then
 
         if [ "$dump_ok" -eq 0 ]; then
             rm -f "$dump_file"
-            if tier2_wp_db_dump "$domain" "$vd" "$vhost_user" "$site_php_ver" "$db_name" "$dump_file"; then
+            if tier2_wp_db_dump "$domain" "$vd" "$vhost_user" "$site_php_ver" "$db_name" "$dump_file" "$dump_err_file"; then
                 if [ -f "$dump_file" ] && [ "$(stat -c '%s' "$dump_file" 2>/dev/null || echo 0)" -gt 64 ]; then
                     dump_ok=1
                 fi
@@ -450,12 +517,15 @@ if [ "$BACKUP_DATABASES" -eq 1 ]; then
         fi
 
         if [ "$dump_ok" -eq 1 ]; then
+            rm -f "$dump_err_file"
             chmod 600 "$dump_file"
             stream_and_purge_artifact "$dump_file" || true
         else
             rm -f "$dump_file"
             FAILED_COUNT=$((FAILED_COUNT + 1))
-            echo -e "   ${RED}⚠️  [WARNING] Failed to dump database '$db_name' for $domain.${NC}" >&2
+            local_err=$(head -n 3 "$dump_err_file" 2>/dev/null | tr '\n' ' ' || true)
+            rm -f "$dump_err_file"
+            echo -e "   ${RED}⚠️  [WARNING] Failed to dump database '$db_name' for $domain: ${local_err:-unknown error}${NC}" >&2
         fi
     done
 fi
@@ -471,6 +541,7 @@ if [ "$BACKUP_FILES" -eq 1 ]; then
         [[ "$domain" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$ ]] || continue
 
         tar_file="${STAGING_VAULT}/${domain}_web_${TIMESTAMP}.tar.gz"
+        tar_err_file=$(mktemp "${STAGING_VAULT}/tar_err_XXXXXX")
         echo -e "   Archiving /var/www/$domain (Excluding root logs, tmp & cache)..."
 
         set +e
@@ -478,28 +549,42 @@ if [ "$BACKUP_FILES" -eq 1 ]; then
             --exclude="${domain}/logs" \
             --exclude="${domain}/tmp" \
             --exclude="${domain}/public_html/wp-content/cache" \
-            -C "/var/www" "$domain" 2>/dev/null
+            -C "/var/www" "$domain" 2>"$tar_err_file"
         tar_rc=$?
         set -e
 
         if [ "$tar_rc" -eq 0 ] || { [ "$tar_rc" -eq 1 ] && [ -s "$tar_file" ]; }; then
+            if [ "$tar_rc" -eq 1 ] && [ -s "$tar_err_file" ]; then
+                echo -e "   ${YELLOW}ℹ️  tar warning for ${domain}:${NC} $(head -n 2 "$tar_err_file" | tr '\n' ' ')"
+            fi
+            rm -f "$tar_err_file"
             chmod 600 "$tar_file"
             stream_and_purge_artifact "$tar_file" || true
         else
             rm -f "$tar_file"
             FAILED_COUNT=$((FAILED_COUNT + 1))
-            echo -e "   ${RED}⚠️  [WARNING] Failed to archive web files for $domain (tar exit: ${tar_rc}).${NC}" >&2
+            tar_err_msg=$(head -n 3 "$tar_err_file" 2>/dev/null | tr '\n' ' ' || true)
+            rm -f "$tar_err_file"
+            echo -e "   ${RED}⚠️  [WARNING] Failed to archive web files for $domain (tar exit: ${tar_rc}): ${tar_err_msg:-unknown error}${NC}" >&2
         fi
     done
 fi
 
-# 5.3 Server Control-Plane Configuration Backup (VHosts, FPM Pools, State, Logrotate, Cron)
+# 5.3 Server Control-Plane Configuration Backup (Full DR: VHosts, Snippets, SSL, FPM, Redis ACL, Security)
 echo -e "\n${BLUE}--- [3/3] Archiving Server Control-Plane Configurations ---${NC}"
 cfg_targets=()
 [ -d "/etc/bashboard/sites" ] && cfg_targets+=( "/etc/bashboard/sites" )
 [ -f "/etc/bashboard/backup.conf" ] && cfg_targets+=( "/etc/bashboard/backup.conf" )
+[ -f "/etc/bashboard/redis-admin.cred" ] && cfg_targets+=( "/etc/bashboard/redis-admin.cred" )
+[ -f "/etc/redis/users.acl" ] && cfg_targets+=( "/etc/redis/users.acl" )
 [ -d "/etc/nginx/sites-available" ] && cfg_targets+=( "/etc/nginx/sites-available" )
 [ -d "/etc/nginx/conf.d" ] && cfg_targets+=( "/etc/nginx/conf.d" )
+[ -d "/etc/nginx/snippets" ] && cfg_targets+=( "/etc/nginx/snippets" )
+[ -d "/etc/nginx/ssl" ] && cfg_targets+=( "/etc/nginx/ssl" )
+[ -d "/etc/letsencrypt" ] && cfg_targets+=( "/etc/letsencrypt" )
+[ -f "/etc/sysctl.d/99-bashboard-security.conf" ] && cfg_targets+=( "/etc/sysctl.d/99-bashboard-security.conf" )
+[ -f "/etc/ssh/sshd_config.d/00-bashboard-hardening.conf" ] && cfg_targets+=( "/etc/ssh/sshd_config.d/00-bashboard-hardening.conf" )
+[ -f "/etc/fail2ban/jail.d/00-bashboard.conf" ] && cfg_targets+=( "/etc/fail2ban/jail.d/00-bashboard.conf" )
 shopt -s nullglob
 for _p in /etc/php/*/fpm/pool.d /etc/logrotate.d/vhost-* /etc/cron.d/bashboard-*; do
     cfg_targets+=( "$_p" )
@@ -508,13 +593,23 @@ shopt -u nullglob
 
 if [ ${#cfg_targets[@]} -gt 0 ]; then
     cfg_tar="${STAGING_VAULT}/server_configs_${TIMESTAMP}.tar.gz"
-    if tar -czf "$cfg_tar" "${cfg_targets[@]}" 2>/dev/null && [ -s "$cfg_tar" ]; then
+    cfg_err_file=$(mktemp "${STAGING_VAULT}/cfg_err_XXXXXX")
+
+    set +e
+    tar -czf "$cfg_tar" "${cfg_targets[@]}" 2>"$cfg_err_file"
+    cfg_rc=$?
+    set -e
+
+    if { [ "$cfg_rc" -eq 0 ] || [ "$cfg_rc" -eq 1 ]; } && [ -s "$cfg_tar" ]; then
+        rm -f "$cfg_err_file"
         chmod 600 "$cfg_tar"
         stream_and_purge_artifact "$cfg_tar" || true
     else
         rm -f "$cfg_tar"
         FAILED_COUNT=$((FAILED_COUNT + 1))
-        echo -e "   ${RED}⚠️  [WARNING] Failed to archive server control-plane configs.${NC}" >&2
+        cfg_err_msg=$(head -n 3 "$cfg_err_file" 2>/dev/null | tr '\n' ' ' || true)
+        rm -f "$cfg_err_file"
+        echo -e "   ${RED}⚠️  [WARNING] Failed to archive server control-plane configs (exit: ${cfg_rc}): ${cfg_err_msg:-unknown error}${NC}" >&2
     fi
 fi
 
@@ -583,7 +678,7 @@ echo -e "Remote Destination : ${YELLOW}${REMOTE_DEST}${NC}"
 echo -e "Artifacts Uploaded : ${GREEN}${UPLOADED_COUNT} files (0 failures)${NC}"
 echo -e "Databases Dumped   : ${WHITE}$( [ "$BACKUP_DATABASES" -eq 1 ] && echo "Active (--single-transaction)" || echo "Skipped" )${NC}"
 echo -e "Web Assets Staged  : ${WHITE}$( [ "$BACKUP_FILES" -eq 1 ] && echo "Active (Per-Site Streamed)" || echo "Skipped" )${NC}"
-echo -e "Server Configs     : ${GREEN}Included (Nginx, FPM, State, Logrotate, Cron)${NC}"
+echo -e "Server Configs     : ${GREEN}Included (Nginx, Snippets, SSL, FPM, Redis ACL, Security)${NC}"
 echo -e "Remote Retention   : ${GREEN}${RETENTION_DAYS} Days (Min ${MIN_KEEP_SNAPSHOTS} snapshots always kept)${NC}"
 echo -e "${GREEN}==================================================================${NC}"
 exit 0

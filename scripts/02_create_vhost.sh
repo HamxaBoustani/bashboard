@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # BASHBOARD MODULE: [02] Nginx Virtual Host & Architecture Deployer (TUI Edition)
-# Version:          1.9.1 (Security Audit Hardened: Root-Owned ACME Webroot,
-#                   Root-Isolated FPM Slowlog, 32-Bit SHA-256 Tenant Hashes +
-#                   Collision Abort, set -E Atomic Rollback, SHA-256 Redis ACLs
-#                   with Safe Left-to-Right Order, OPcache Cross-Tenant Guard)
+# Version:          1.9.2 (Security Audit Hardened: Uploads Sensitive-Ext Deny,
+#                   SAN-Safe Uploads SSL Replacement, Redis ACL flock, WP SHA-1
+#                   Verification, Root-Owned ACME/Slowlog, 32-Bit Tenant Hashes,
+#                   set -E Atomic Rollback, Zero-Root-Deref Permissions)
 # Architecture:     Interactive TUI Configurator | Commercial Hosting Standard
 # Platform:         Debian 11/12/13, Ubuntu 22.04/24.04/26.04 LTS
 # ==============================================================================
@@ -55,7 +55,7 @@ if ! command -v mariadb >/dev/null 2>&1; then
     fi
 fi
 
-for cmd in nginx wget unzip curl openssl sed awk getent hostname useradd groupadd usermod wp sha256sum; do
+for cmd in nginx wget unzip curl openssl sed awk getent hostname useradd groupadd usermod wp sha256sum sha1sum flock; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo -e "${RED}❌ [FATAL] Missing required core utility: '$cmd'. Provision LEMP stack first.${NC}" >&2
         exit 1
@@ -105,6 +105,11 @@ DEFAULT_PHP=$(echo "$AVAILABLE_PHPS" | awk -F',' '{print $NF}' | tr -d '[:space:
 # ------------------------------------------------------------------------------
 readonly ACME_WEBROOT="/var/www/_acme-challenge"
 readonly SLOWLOG_DIR="/var/log/php-fpm"
+if [ -d "/run" ]; then
+    readonly REDIS_ACL_LOCK="/run/bashboard_redis_acl.lock"
+else
+    readonly REDIS_ACL_LOCK="/var/run/bashboard_redis_acl.lock"
+fi
 
 DOMAIN=""
 PHP_VER="$DEFAULT_PHP"
@@ -215,14 +220,14 @@ run_mysql_admin() {
     fi
 }
 
-# Per-tenant Redis ACL lifecycle helpers (SHA-256 hashed passwords & safe left-to-right rule order)
+# Per-tenant Redis ACL lifecycle helpers (SHA-256 hashed passwords, flock-safe & left-to-right order)
 provision_redis_tenant_acl() {
     local t_user="$1"
     local t_prefix="$2"
     local acl_file="/etc/redis/users.acl"
     local admin_cred="/etc/bashboard/redis-admin.cred"
 
-    if ! command -v redis-cli >/dev/null 2>&1 || [ ! -f "$acl_file" ] || [ ! -f "$admin_cred" ]; then
+    if ! command -v redis-cli >/dev/null 2>&1 || [ ! -f "$acl_file" ] || [ -L "$acl_file" ] || [ ! -f "$admin_cred" ] || [ -L "$admin_cred" ]; then
         return 0
     fi
     if ! systemctl is-active --quiet redis-server 2>/dev/null; then
@@ -241,22 +246,30 @@ provision_redis_tenant_acl() {
     # Left-to-right strict ACL: -@dangerous -@admin placed AFTER +@keyspace (blocks SWAPDB/MIGRATE/RESTORE/CLIENT)
     local acl_line="user ${t_user} on #${t_sha256} ~${t_prefix}* -@all +@read +@write +@keyspace +@transaction +auth +quit +ping +echo +select +hello -@dangerous -@admin -flushall -flushdb -keys +info"
 
-    sed -i "/^user ${t_user} /d" "$acl_file"
-    echo "$acl_line" >> "$acl_file"
-    chown redis:redis "$acl_file" 2>/dev/null || chown root:redis "$acl_file" 2>/dev/null || true
-    chmod 640 "$acl_file"
+    (
+        umask 077
+        [ -L "$REDIS_ACL_LOCK" ] && exit 1
+        exec 202>>"$REDIS_ACL_LOCK"
+        flock -w 10 202 || exit 1
 
-    if REDISCLI_AUTH="$r_admin_pass" redis-cli --user "$r_admin_user" ACL LOAD >/dev/null 2>&1; then
-        REDIS_ACL_PROVISIONED=1
-        REDIS_TENANT_USER="$t_user"
-        REDIS_TENANT_PASS="$t_pass"
-        REDIS_TENANT_PREFIX="$t_prefix"
-    else
         sed -i "/^user ${t_user} /d" "$acl_file"
+        echo "$acl_line" >> "$acl_file"
         chown redis:redis "$acl_file" 2>/dev/null || chown root:redis "$acl_file" 2>/dev/null || true
         chmod 640 "$acl_file"
-        REDISCLI_AUTH="$r_admin_pass" redis-cli --user "$r_admin_user" ACL LOAD >/dev/null 2>&1 || true
-    fi
+
+        if ! REDISCLI_AUTH="$r_admin_pass" redis-cli --user "$r_admin_user" ACL LOAD >/dev/null 2>&1; then
+            sed -i "/^user ${t_user} /d" "$acl_file"
+            chown redis:redis "$acl_file" 2>/dev/null || chown root:redis "$acl_file" 2>/dev/null || true
+            chmod 640 "$acl_file"
+            REDISCLI_AUTH="$r_admin_pass" redis-cli --user "$r_admin_user" ACL LOAD >/dev/null 2>&1 || true
+            exit 1
+        fi
+    ) || return 0
+
+    REDIS_ACL_PROVISIONED=1
+    REDIS_TENANT_USER="$t_user"
+    REDIS_TENANT_PASS="$t_pass"
+    REDIS_TENANT_PREFIX="$t_prefix"
 }
 
 revoke_redis_tenant_acl() {
@@ -265,18 +278,25 @@ revoke_redis_tenant_acl() {
     local admin_cred="/etc/bashboard/redis-admin.cred"
 
     if [ -f "$acl_file" ] && [ ! -L "$acl_file" ] && [ -n "$t_user" ]; then
-        sed -i "/^user ${t_user} /d" "$acl_file" 2>/dev/null || true
-        chown redis:redis "$acl_file" 2>/dev/null || chown root:redis "$acl_file" 2>/dev/null || true
-        chmod 640 "$acl_file" 2>/dev/null || true
+        (
+            umask 077
+            [ -L "$REDIS_ACL_LOCK" ] && exit 0
+            exec 202>>"$REDIS_ACL_LOCK"
+            flock -w 10 202 || exit 0
 
-        if [ -f "$admin_cred" ] && command -v redis-cli >/dev/null 2>&1; then
-            local r_admin_user r_admin_pass
-            r_admin_user=$(grep -E '^REDIS_ADMIN_USER=' "$admin_cred" 2>/dev/null | cut -d'=' -f2- || echo "bashboard_admin")
-            r_admin_pass=$(grep -E '^REDIS_ADMIN_PASS=' "$admin_cred" 2>/dev/null | cut -d'=' -f2- || true)
-            if [ -n "$r_admin_pass" ]; then
-                REDISCLI_AUTH="$r_admin_pass" redis-cli --user "$r_admin_user" ACL LOAD >/dev/null 2>&1 || true
+            sed -i "/^user ${t_user} /d" "$acl_file" 2>/dev/null || true
+            chown redis:redis "$acl_file" 2>/dev/null || chown root:redis "$acl_file" 2>/dev/null || true
+            chmod 640 "$acl_file" 2>/dev/null || true
+
+            if [ -f "$admin_cred" ] && [ ! -L "$admin_cred" ] && command -v redis-cli >/dev/null 2>&1; then
+                local r_admin_user r_admin_pass
+                r_admin_user=$(grep -E '^REDIS_ADMIN_USER=' "$admin_cred" 2>/dev/null | cut -d'=' -f2- || echo "bashboard_admin")
+                r_admin_pass=$(grep -E '^REDIS_ADMIN_PASS=' "$admin_cred" 2>/dev/null | cut -d'=' -f2- || true)
+                if [ -n "$r_admin_pass" ]; then
+                    REDISCLI_AUTH="$r_admin_pass" redis-cli --user "$r_admin_user" ACL LOAD >/dev/null 2>&1 || true
+                fi
             fi
-        fi
+        ) || true
     fi
 }
 
@@ -298,7 +318,7 @@ draw_vhost_tui() {
     fi
 
     echo -e "${CYAN}┌────────────────────────────────────────────────────────────────────────────────────────────┐${NC}"
-    printf "   🚀 ${BOLD}${WHITE}%-50s${NC}    ${GREEN}Module: %-25s${NC}\n" "BASHBOARD VHOST SUITE (V1.9.1)" "Virtual Host Provisioner"
+    printf "   🚀 ${BOLD}${WHITE}%-50s${NC}    ${GREEN}Module: %-25s${NC}\n" "BASHBOARD VHOST SUITE (V1.9.2)" "Virtual Host Provisioner"
     echo -e "${CYAN}├────────────────────────────────────────────────────────────────────────────────────────────┤${NC}"
     echo -e "   📋 ${PURPLE}${BOLD}VIRTUAL HOST TOPOLOGY & CONFIGURATION MATRIX${NC}"
     echo -e "      Configure the virtual host parameters before executing server changes."
@@ -484,6 +504,12 @@ rollback_on_failure() {
 
         if [ "$PAYLOAD_TYPE" == "wordpress" ] && [ -n "${DB_NAME:-}" ] && [ "$DB_PREEXISTED" -eq 0 ]; then
             run_mysql_admin -e "DROP DATABASE IF EXISTS \`$DB_NAME\`; DROP USER IF EXISTS '$DB_USER'@'localhost';" 2>/dev/null || true
+        fi
+
+        if id -u "$vhost_user" >/dev/null 2>&1; then
+            pkill -u "$vhost_user" -15 2>/dev/null || true
+            sleep 0.2
+            pkill -u "$vhost_user" -9 2>/dev/null || true
         fi
 
         rm -rf "/var/www/${DOMAIN:?}"
@@ -790,10 +816,14 @@ server {
         deny all;
     }
 
-    # 4. Zero-Trust Media Sandboxing + Nested Static Asset Caching
+    # 4. Zero-Trust Media Sandboxing + Hidden/Sensitive Ext Block + Static Asset Caching
+    #    (Regex blocks repeated inside ^~ locations because ^~ halts server-level regex matching)
     location ^~ /wp-content/uploads/ {
         try_files \$uri =404;
-        location ~* \.php$ {
+        location ~ /\. {
+            deny all;
+        }
+        location ~* \.(?:php|phtml|phar|bak|old|orig|save|sql|log|swp)$ {
             deny all;
         }
         location ~* \.(?:js|css|png|jpg|jpeg|gif|ico|svg|webp|avif|woff|woff2|mp4|pdf)$ {
@@ -807,7 +837,10 @@ server {
     }
     location ^~ /uploads/ {
         try_files \$uri =404;
-        location ~* \.php$ {
+        location ~ /\. {
+            deny all;
+        }
+        location ~* \.(?:php|phtml|phar|bak|old|orig|save|sql|log|swp)$ {
             deny all;
         }
         location ~* \.(?:js|css|png|jpg|jpeg|gif|ico|svg|webp|avif|woff|woff2|mp4|pdf)$ {
@@ -899,8 +932,8 @@ server {
     root $media_root;
     index index.html;
 
-    ssl_certificate     $cert_file;
-    ssl_certificate_key $key_file;
+    ssl_certificate     $cert_file; # bashboard-ssl-uploads
+    ssl_certificate_key $key_file; # bashboard-ssl-uploads
     include snippets/ssl-params.conf;
 
     access_log $logs_dir/uploads_access.log;
@@ -917,12 +950,16 @@ server {
         try_files \$uri =404;
     }
 
+    location ~ /\. {
+        deny all;
+    }
+
     location / {
         try_files \$uri \$uri/ =404;
     }
 
-    # Zero-Trust Policy: Terminate any executable PHP execution attempt
-    location ~* \.php$ {
+    # Zero-Trust Policy: Terminate executable scripts & sensitive backup/log extensions
+    location ~* \.(?:php|phtml|phar|bak|old|orig|save|sql|log|swp)$ {
         deny all;
     }
 
@@ -979,12 +1016,18 @@ setup_url="https://$DOMAIN/"
 if [ "$PAYLOAD_TYPE" == "wordpress" ]; then
     echo -e "\n   [6/8] Staging WordPress Core & Generating Zero-Leak wp-config.php..."
 
-    rm -rf "$tmp_dir/wp-latest.zip" "$tmp_dir/wordpress"
+    rm -rf "$tmp_dir/wp-latest.zip" "$tmp_dir/wp-latest.zip.sha1" "$tmp_dir/wordpress"
     wget -qO "$tmp_dir/wp-latest.zip" https://wordpress.org/latest.zip
+    wget -qO "$tmp_dir/wp-latest.zip.sha1" https://wordpress.org/latest.zip.sha1
+    wp_expected_sha1=$(tr -d '[:space:]' < "$tmp_dir/wp-latest.zip.sha1")
+    if [[ ! "$wp_expected_sha1" =~ ^[0-9a-fA-F]{40}$ ]] || ! echo "${wp_expected_sha1}  ${tmp_dir}/wp-latest.zip" | sha1sum -c - >/dev/null 2>&1; then
+        echo -e "   ${RED}❌ [FATAL] WordPress latest.zip SHA-1 checksum verification failed!${NC}" >&2
+        rollback_on_failure "$LINENO" 1
+    fi
     unzip -q -o "$tmp_dir/wp-latest.zip" -d "$tmp_dir/"
 
     cp -a "$tmp_dir/wordpress/." "$project_root/"
-    rm -rf "$tmp_dir/wp-latest.zip" "$tmp_dir/wordpress"
+    rm -rf "$tmp_dir/wp-latest.zip" "$tmp_dir/wp-latest.zip.sha1" "$tmp_dir/wordpress"
     mkdir -p "$media_root"
 
     WP_PHP_BIN="php"
@@ -1067,26 +1110,26 @@ fi
 echo -e "   [7/8] Applying Root-Anchored POSIX isolation & Split-Dir Logrotate..."
 
 # 1. Root-Anchored Base Directory (root:$vhost_user 750)
-chown "root:$vhost_user" "/var/www/$DOMAIN"
+chown -h "root:$vhost_user" "/var/www/$DOMAIN"
 chmod 750 "/var/www/$DOMAIN"
 
 # 2. Web payload owned by tenant: Allows one-click plugin/theme updates directly from WP Dashboard
-chown -R "$vhost_user:$vhost_user" "$project_root"
-find "$project_root" -type d -exec chmod 755 {} +
-find "$project_root" -type f -exec chmod 644 {} +
+chown -h -P -R "$vhost_user:$vhost_user" "$project_root"
+runuser -u "$vhost_user" -- find "$project_root" -type d -exec chmod 755 {} +
+runuser -u "$vhost_user" -- find "$project_root" -type f -exec chmod 644 {} +
 
 # 3. wp-config.php restricted to tenant user (600)
-if [ -f "$project_root/wp-config.php" ]; then
-    chown "$vhost_user:$vhost_user" "$project_root/wp-config.php"
-    chmod 600 "$project_root/wp-config.php"
+if [ -f "$project_root/wp-config.php" ] && [ ! -L "$project_root/wp-config.php" ]; then
+    chown -h "$vhost_user:$vhost_user" "$project_root/wp-config.php"
+    runuser -u "$vhost_user" -- chmod 600 "$project_root/wp-config.php"
 fi
 
 # 4. Split Logs Hierarchy:
 #    - logs/     -> www-data:$vhost_user (750): Tenant read-only (CVE-2016-1247 immune)
 #    - logs/php/ -> $vhost_user:$vhost_user (750): Worker error log only (slowlog is in root-owned /var/log/php-fpm/)
-chown "www-data:$vhost_user" "$logs_dir"
+chown -h "www-data:$vhost_user" "$logs_dir"
 chmod 750 "$logs_dir"
-chown "$vhost_user:$vhost_user" "$php_logs_dir"
+chown -h "$vhost_user:$vhost_user" "$php_logs_dir"
 chmod 750 "$php_logs_dir"
 
 # 5. Dedicated Logrotate Drop-in (3 isolated tiers: Nginx, Worker PHP error_log, Root Master slowlog)
@@ -1316,6 +1359,7 @@ issue_letsencrypt_ssl() {
     [[ "$enable_media" -eq 1 ]] && candidate_domains+=("uploads.$domain")
 
     local verified_domains=()
+    local uploads_verified=0
 
     for d in "${candidate_domains[@]}"; do
         local resolved_ip match_found=0
@@ -1332,6 +1376,7 @@ issue_letsencrypt_ssl() {
 
         if [ "$match_found" -eq 1 ]; then
             verified_domains+=("$d")
+            [[ "$d" == "uploads.$domain" ]] && uploads_verified=1
         else
             if [[ "$d" == "$domain" ]]; then
                 echo -e "         ${YELLOW}⚠️  DNS pre-flight check bypassed for primary domain '$d':${NC}"
@@ -1370,16 +1415,27 @@ issue_letsencrypt_ssl() {
         if [[ -f "$le_fullchain" && -f "$le_privkey" ]]; then
             local esc_cert="${cert_file//./\\.}"
             local esc_key="${key_file//./\\.}"
-            sed -i "s|ssl_certificate[[:space:]]\+${esc_cert};|ssl_certificate     $le_fullchain;|g" "$nginx_conf"
-            sed -i "s|ssl_certificate_key[[:space:]]\+${esc_key};|ssl_certificate_key $le_privkey;|g" "$nginx_conf"
+            local esc_le_fullchain="${le_fullchain//./\\.}"
+            local esc_le_privkey="${le_privkey//./\\.}"
+
+            if [ "$enable_media" -eq 1 ] && [ "$uploads_verified" -eq 0 ]; then
+                # Preserve self-signed fallback cert on uploads.$domain if it wasn't verified in SAN
+                sed -i "/# bashboard-ssl-uploads$/! s|ssl_certificate[[:space:]]\+${esc_cert};|ssl_certificate     $le_fullchain;|g" "$nginx_conf"
+                sed -i "/# bashboard-ssl-uploads$/! s|ssl_certificate_key[[:space:]]\+${esc_key};|ssl_certificate_key $le_privkey;|g" "$nginx_conf"
+            else
+                sed -i "s|ssl_certificate[[:space:]]\+${esc_cert};|ssl_certificate     $le_fullchain;|g" "$nginx_conf"
+                sed -i "s|ssl_certificate_key[[:space:]]\+${esc_key};|ssl_certificate_key $le_privkey;|g" "$nginx_conf"
+            fi
 
             if nginx -t >/dev/null 2>&1; then
                 systemctl reload nginx
-                rm -f "$cert_file" "$key_file"
+                if [ "$enable_media" -eq 0 ] || [ "$uploads_verified" -eq 1 ]; then
+                    rm -f "$cert_file" "$key_file"
+                fi
                 echo -e "         ${GREEN}✅ Let's Encrypt certificate cleanly bound for: ${verified_domains[*]}${NC}"
             else
-                sed -i "s|ssl_certificate[[:space:]]\+$le_fullchain;|ssl_certificate     $cert_file;|g" "$nginx_conf"
-                sed -i "s|ssl_certificate_key[[:space:]]\+$le_privkey;|ssl_certificate_key $key_file;|g" "$nginx_conf"
+                sed -i "s|ssl_certificate[[:space:]]\+${esc_le_fullchain};|ssl_certificate     $cert_file;|g" "$nginx_conf"
+                sed -i "s|ssl_certificate_key[[:space:]]\+${esc_le_privkey};|ssl_certificate_key $key_file;|g" "$nginx_conf"
                 echo -e "         ${RED}❌ Nginx reload failed with new cert; reverted to self-signed fallback.${NC}"
             fi
         fi

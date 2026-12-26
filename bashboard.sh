@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # BASHBOARD - Enterprise VPS Management System
-# Version:      1.9.1 (Security Audit Hardened: EOF Spin Guard, Strict Module
+# Version:      1.9.2 (Security Audit Hardened: EOF Spin Guard, Strict Module
 #               Ownership/Mode Verification, Auto-Expiring Failed IP Cache,
 #               Zero-Leak FD200, Catchall-Filtered Dual SSL Sensor)
 # Architecture: Multi-Tier | Active Caching | 100% Absolute Column Alignment

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # BASHBOARD MODULE: [07] Virtual Host & Tenant Purge Engine (TUI Edition)
-# Version:          1.9.1 (Security Audit Hardened: Non-Aborting Nginx Reload,
+# Version:          1.9.2 (Security Audit Hardened: Non-Aborting Nginx Reload,
 #                   Strict FQDN & html/acme Guard, Visible DB Drop Failures,
 #                   Root Slowlog Cleanup, Tagged /etc/hosts Purge, Live Redis ACL)
 # Architecture:     Interactive TUI Configurator | Destructive Safety Guardrails

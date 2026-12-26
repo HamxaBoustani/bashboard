@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # BASHBOARD MODULE: [06] Enterprise Log Rotation & Disk Space Optimizer
-# Version:          1.9.1 (Security Audit Hardened: 3-Tier Sync with Root
+# Version:          1.9.2 (Security Audit Hardened: 3-Tier Sync with Root
 #                   /var/log/php-fpm Slowlog, Base-10 Octal-Safe Arithmetic,
 #                   Safe Non-Destructive Default Vacuum, Legacy v1.8 Fallback)
 # Architecture:     Multi-Layer Log Rotation | Journal Vacuum | Zero-Crash SRE
